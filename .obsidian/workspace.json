@@ -11,10 +11,17 @@
             "id": "23902ae47ed9806d",
             "type": "leaf",
             "state": {
-              "type": "graph",
-              "state": {},
-              "icon": "lucide-git-fork",
-              "title": "Graph view"
+              "type": "markdown",
+              "state": {
+                "file": "BUILD_STATUS.md",
+                "mode": "source",
+                "source": false,
+                "backlinks": null,
+                "propertiesDisplay": null,
+                "inlineTitle": null
+              },
+              "icon": "lucide-file",
+              "title": "BUILD_STATUS"
             }
           }
         ]
@@ -95,6 +102,7 @@
             "state": {
               "type": "backlink",
               "state": {
+                "file": "BUILD_STATUS.md",
                 "collapseAll": false,
                 "extraContext": false,
                 "sortOrder": "alphabetical",
@@ -113,6 +121,7 @@
             "state": {
               "type": "outgoing-link",
               "state": {
+                "file": "BUILD_STATUS.md",
                 "linksCollapsed": false,
                 "unlinkedCollapsed": true
               },
@@ -155,6 +164,7 @@
             "state": {
               "type": "outline",
               "state": {
+                "file": "BUILD_STATUS.md",
                 "followCursor": false,
                 "showSearch": false,
                 "searchQuery": ""
@@ -183,6 +193,9 @@
   },
   "active": "23902ae47ed9806d",
   "lastOpenFiles": [
+    "SRS.md",
+    "README.md",
+    "Statuses.md",
     "BUILD_STATUS.md",
     "AC-01.md",
     "00_Map of Contents.md",
@@ -199,17 +212,14 @@
     "AC-05.md",
     "FR-05.md",
     "FR-01.md",
-    "Statuses.md",
     "ARCHITECTURE.md",
     "actual_Problem_Statement.md",
-    "SRS.md",
     "backupguard/__pycache__/status.cpython-311.pyc",
     "backupguard/__pycache__/__init__.cpython-311.pyc",
     "backupguard/status.py",
     "backupguard/__main__.py",
     "backupguard/cli.py",
     "backupguard/__init__.py",
-    "README.md",
     "PRD.md",
     "MVP.md"
   ]
