@@ -8,6 +8,10 @@ The ``chunking_algorithm`` recorded in every :class:`Fingerprint` tells you
 whether FastCDC or the fixed-size fallback actually produced the chunks.
 This prevents silent algorithm substitution from invalidating research
 benchmarks (MVP hour 4).
+
+Whole-file SHA-256 hashing is streamed in 1 MiB blocks. No memory guarantee
+is made for the FastCDC library itself — its internal buffering behaviour
+depends on the installed version and platform.
 """
 
 from __future__ import annotations
@@ -22,14 +26,29 @@ try:
 except ImportError:  # pragma: no cover - fallback only if fastcdc is absent
     fastcdc = None  # type: ignore[assignment]
 
+try:
+    from importlib.metadata import version, PackageNotFoundError
+
+    try:
+        FASTCDC_VERSION = version("fastcdc")
+    except PackageNotFoundError:
+        FASTCDC_VERSION = None
+except ImportError:  # pragma: no cover - Python < 3.8
+    FASTCDC_VERSION = None
+
 BLOCK_SIZE = 1024 * 1024  # 1 MiB
 
 FASTCDC = "FASTCDC"
 FIXED_SIZE = "FIXED_SIZE"
+NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
 class UnstableFileError(Exception):
     """Raised when a file changes during fingerprinting."""
+
+
+class FastCDCUnavailableError(RuntimeError):
+    """Raised when FastCDC is required but unavailable or fails."""
 
 
 class InvalidChunkParameterError(ValueError):
@@ -51,6 +70,9 @@ class Fingerprint:
 
     ``chunking_algorithm`` records which chunker actually produced the chunks
     so benchmarks cannot silently substitute fixed-size for FastCDC.
+    ``fallback_reason`` explains why fixed-size was used (or None).
+    ``chunking_version`` records the installed FastCDC package version
+    (or None when not applicable / unavailable).
     The chunking parameters are stored for reproducibility.
     """
 
@@ -59,6 +81,8 @@ class Fingerprint:
     sha256: str
     chunks: list[Chunk]
     chunking_algorithm: str
+    fallback_reason: str | None
+    chunking_version: str | None
     min_size: int
     avg_size: int
     max_size: int
@@ -96,21 +120,46 @@ def _parse_fastcdc_iterator(iterator) -> list[tuple[int, int]]:
     return chunks
 
 
+def _read_chunk(path: Path, offset: int, length: int) -> Chunk:
+    """Read one chunk from ``path`` and return a :class:`Chunk` with its hash.
+
+    Raises :class:`UnstableFileError` if the read returns fewer bytes than
+    requested.
+    """
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        data = fh.read(length)
+    if len(data) != length:
+        raise UnstableFileError(
+            f"Incomplete chunk read at offset {offset}: "
+            f"expected {length} bytes, got {len(data)}"
+        )
+    return Chunk(
+        offset=offset,
+        length=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+
 def chunk_file(
     path: Path,
     min_size: int = 4 * 1024,
     avg_size: int = 16 * 1024,
     max_size: int = 64 * 1024,
     require_fastcdc: bool = False,
-) -> tuple[list[Chunk], str]:
+) -> tuple[list[Chunk], str, str | None]:
     """Return content-defined chunks of ``path`` with SHA-256 per chunk.
 
-    Returns ``(chunks, algorithm_used)`` where ``algorithm_used`` is
-    ``"FASTCDC"`` or ``"FIXED_SIZE"``.
+    Returns ``(chunks, algorithm_used, fallback_reason)`` where
+    ``algorithm_used`` is ``"FASTCDC"``, ``"FIXED_SIZE"``, or
+    ``"NOT_APPLICABLE"`` (empty file). ``fallback_reason`` explains why
+    fixed-size was used, or ``None`` when FastCDC succeeded or was not
+    applicable.
 
     If FastCDC is unavailable or raises, the fixed-size fallback is used
-    unless ``require_fastcdc`` is ``True``, in which case the error is
-    re-raised instead of silently substituting another algorithm.
+    unless ``require_fastcdc`` is ``True``, in which case
+    :class:`FastCDCUnavailableError` is raised instead of silently
+    substituting another algorithm.
     """
     # Validate chunking parameters up front.
     if not (0 < min_size <= avg_size <= max_size):
@@ -121,55 +170,54 @@ def chunk_file(
 
     size = path.stat().st_size
 
-    # Empty file: no chunks needed.
+    # Empty file: no chunking algorithm was executed.
     if size == 0:
-        return [], FASTCDC
+        return [], NOT_APPLICABLE, None
 
-    raw_chunks: list[tuple[int, int]] = []
-    algorithm = FIXED_SIZE
-
-    if fastcdc is not None:
-        try:
-            iterator = fastcdc(str(path), min_size, avg_size, max_size)
-            raw_chunks = _parse_fastcdc_iterator(iterator)
-            algorithm = FASTCDC
-        except Exception as exc:  # noqa: BLE001 - FastCDC is a third-party API
-            if require_fastcdc:
-                raise
-
-    if algorithm != FASTCDC:
-        raw_chunks = list(_fixed_chunks(size, avg_size))
-        algorithm = FIXED_SIZE
-
-    chunks: list[Chunk] = []
-    with open(path, "rb") as fh:
-        for offset, length in raw_chunks:
-            if offset < 0 or length <= 0:
-                raise InvalidChunkParameterError(
-                    f"Invalid chunk at offset {offset}: length {length}"
-                )
-            fh.seek(offset)
-            data = fh.read(length)
-            if len(data) != length:
-                raise UnstableFileError(
-                    f"Incomplete chunk read at offset {offset}: "
-                    f"expected {length} bytes, got {len(data)}"
-                )
-            chunks.append(
-                Chunk(
-                    offset=offset,
-                    length=len(data),
-                    sha256=hashlib.sha256(data).hexdigest(),
-                )
+    # FastCDC required but not installed.
+    if fastcdc is None:
+        if require_fastcdc:
+            raise FastCDCUnavailableError(
+                "FastCDC is required but the fastcdc package is not installed"
             )
+        return (
+            [
+                _read_chunk(path, offset, length)
+                for offset, length in _fixed_chunks(size, avg_size)
+            ],
+            FIXED_SIZE,
+            "fastcdc_not_installed",
+        )
 
-    return chunks, algorithm
+    # Try FastCDC first.
+    try:
+        iterator = fastcdc(str(path), min_size, avg_size, max_size)
+        raw_chunks = _parse_fastcdc_iterator(iterator)
+        return (
+            [_read_chunk(path, offset, length) for offset, length in raw_chunks],
+            FASTCDC,
+            None,
+        )
+    except Exception as exc:  # noqa: BLE001 - FastCDC is a third-party API
+        if require_fastcdc:
+            raise FastCDCUnavailableError(
+                f"FastCDC is required but failed: {exc}"
+            ) from exc
+        return (
+            [
+                _read_chunk(path, offset, length)
+                for offset, length in _fixed_chunks(size, avg_size)
+            ],
+            FIXED_SIZE,
+            f"fastcdc_error: {exc}",
+        )
 
 
 def chunks_cover_file(chunks: list[Chunk], size: int) -> bool:
     """Validate that chunks start at 0, have no gaps, and end at ``size``.
 
-    Also rejects negative offsets, zero-length chunks and negative lengths.
+    Also rejects negative offsets, zero-length chunks, negative lengths,
+    and chunk boundaries that exceed the file size.
     """
     if size == 0:
         return len(chunks) == 0
@@ -177,19 +225,32 @@ def chunks_cover_file(chunks: list[Chunk], size: int) -> bool:
         return False
 
     first = chunks[0]
-    if first.offset < 0 or first.length <= 0 or first.offset != 0:
+    if (
+        first.offset < 0
+        or first.length <= 0
+        or first.offset != 0
+        or first.offset + first.length > size
+    ):
         return False
 
     for prev, curr in zip(chunks, chunks[1:]):
-        if curr.offset < 0 or curr.length <= 0:
-            return False
-        if curr.offset != prev.offset + prev.length:
+        if (
+            curr.offset < 0
+            or curr.length <= 0
+            or curr.offset != prev.offset + prev.length
+            or curr.offset + curr.length > size
+        ):
             return False
 
     last = chunks[-1]
-    if last.offset < 0 or last.length <= 0:
+    if (
+        last.offset < 0
+        or last.length <= 0
+        or last.offset + last.length != size
+    ):
         return False
-    return last.offset + last.length == size
+
+    return True
 
 
 def fingerprint_file(
@@ -203,11 +264,14 @@ def fingerprint_file(
 
     Captures file metadata before and after hashing to detect concurrent
     modification. Raises :class:`UnstableFileError` if the file changed.
+
+    These checks are best-effort, not a filesystem snapshot: a file could
+    theoretically change between two reads and restore its metadata.
     """
     before = path.stat()
 
     file_sha = sha256_file(path)
-    chunks, algorithm = chunk_file(
+    chunks, algorithm, fallback_reason = chunk_file(
         path,
         min_size=min_size,
         avg_size=avg_size,
@@ -221,10 +285,24 @@ def fingerprint_file(
         before.st_size != after.st_size
         or before.st_mtime_ns != after.st_mtime_ns
         or before.st_ino != after.st_ino
+        or before.st_dev != after.st_dev
+        or before.st_ctime_ns != after.st_ctime_ns
     ):
         raise UnstableFileError(f"File changed during fingerprinting: {path}")
 
     size = before.st_size
+
+    # Validate chunk boundaries against the file size.
+    for chunk in chunks:
+        if (
+            chunk.offset < 0
+            or chunk.length <= 0
+            or chunk.offset + chunk.length > size
+        ):
+            raise ValueError(
+                f"Invalid chunk boundary: offset={chunk.offset}, "
+                f"length={chunk.length}, file_size={size}"
+            )
 
     if not chunks_cover_file(chunks, size):
         raise ValueError(f"Invalid chunk coverage for {path}")
@@ -235,6 +313,8 @@ def fingerprint_file(
         sha256=file_sha,
         chunks=chunks,
         chunking_algorithm=algorithm,
+        fallback_reason=fallback_reason,
+        chunking_version=FASTCDC_VERSION if algorithm == FASTCDC else None,
         min_size=min_size,
         avg_size=avg_size,
         max_size=max_size,

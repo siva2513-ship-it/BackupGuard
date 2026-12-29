@@ -17,12 +17,19 @@ Snapshot of what is implemented as of this commit.
 - Version ID from `mtime_ns`; never overwrites existing objects
 - `UNREACHABLE` when marker is missing
 
-### `backupguard/hashing.py`
+### `backupguard/hashing.py` (FR-02 — complete)
 - `sha256_file()` — streamed in 1 MiB blocks, never loads whole file
-- `chunk_file()` — FastCDC content-defined chunks with per-chunk SHA-256
-- Falls back to fixed-size blocks if FastCDC is unavailable/blocked
-- Empty files handled before chunking
-- `chunks_cover_file()` — validates chunks start at 0, no gaps, end at file size
+- `chunk_file()` — FastCDC content-defined chunks with per-chunk SHA-256; returns `(chunks, algorithm, fallback_reason)`
+- `require_fastcdc=True` raises `FastCDCUnavailableError` instead of silently falling back
+- Empty files return `NOT_APPLICABLE` algorithm (no chunking executed)
+- `fallback_reason` recorded on every fingerprint explaining why fixed-size was used
+- `chunking_version` records installed FastCDC package version via `importlib.metadata`
+- Concurrent modification detected via pre/post `stat` comparison (st_size, st_mtime_ns, st_ino, st_dev, st_ctime_ns)
+- Incomplete chunk reads raise `UnstableFileError`
+- Chunk boundaries validated against file size before reading
+- `chunks_cover_file()` enforced inside `fingerprint_file()`; rejects negative offsets, zero-length chunks, negative lengths, boundaries exceeding file size
+- Chunking parameters validated: `0 < min_size <= avg_size <= max_size`
+- Broad `except Exception` limited to the external FastCDC API call only
 
 ### `backupguard/status.py`
 - Shared status model (SRS.md section 2.6): `VERIFIED`, `METADATA_OK`, `SAMPLE_PASSED`, `CORRUPTED`, `MISSING`, `STALE`, `UNPROTECTED`, `OUTDATED`, `UNREACHABLE`, etc.
@@ -33,8 +40,8 @@ Snapshot of what is implemented as of this commit.
 | Suite | Tests | Status |
 |-------|-------|--------|
 | `tests/test_storage.py` | 7 | Passing |
-| `tests/test_hashing.py` | 9 | Passing |
-| **Total** | **16** | **All passing** |
+| `tests/test_hashing.py` | 26 | Passing |
+| **Total** | **33** | **All passing** |
 
 Run with: `python -m pytest tests/`
 
