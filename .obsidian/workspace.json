@@ -11,17 +11,10 @@
             "id": "23902ae47ed9806d",
             "type": "leaf",
             "state": {
-              "type": "markdown",
-              "state": {
-                "file": "SRS.md",
-                "mode": "source",
-                "source": false,
-                "backlinks": null,
-                "propertiesDisplay": null,
-                "inlineTitle": null
-              },
-              "icon": "lucide-file",
-              "title": "SRS"
+              "type": "graph",
+              "state": {},
+              "icon": "lucide-git-fork",
+              "title": "Graph view"
             }
           }
         ]
@@ -102,7 +95,6 @@
             "state": {
               "type": "backlink",
               "state": {
-                "file": "SRS.md",
                 "collapseAll": false,
                 "extraContext": false,
                 "sortOrder": "alphabetical",
@@ -121,7 +113,6 @@
             "state": {
               "type": "outgoing-link",
               "state": {
-                "file": "SRS.md",
                 "linksCollapsed": false,
                 "unlinkedCollapsed": true
               },
@@ -164,7 +155,6 @@
             "state": {
               "type": "outline",
               "state": {
-                "file": "SRS.md",
                 "followCursor": false,
                 "showSearch": false,
                 "searchQuery": ""
@@ -193,6 +183,8 @@
   },
   "active": "23902ae47ed9806d",
   "lastOpenFiles": [
+    "tests/test_status.py",
+    "SRS.md",
     "backupguard/__pycache__/manifest.cpython-311.pyc",
     "tests/__pycache__/test_manifest.cpython-311-pytest-9.2.0.pyc",
     "backupguard/__pycache__/cli.cpython-311.pyc",
@@ -204,13 +196,11 @@
     "requirements.txt",
     "PRD.md",
     "BUILD_STATUS.md",
-    "SRS.md",
     "README.md",
     "Statuses.md",
     "AC-01.md",
     "00_Map of Contents.md",
     "backupguard/__pycache__/hashing.cpython-311.pyc",
-    "tests/__pycache__/test_hashing.cpython-311-pytest-9.2.0.pyc",
     "FR-17.md",
     "AC-15.md",
     "FR-12.md",
