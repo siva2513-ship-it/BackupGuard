@@ -1,0 +1,26 @@
+# BackupGuard — never commit secrets or state
+.env
+.state/
+state/
+*.env
+__pycache__/
+*.py[cod]
+*$py.class
+.coverage
+.pytest_cache/
+.tox/
+.venv/
+venv/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+# Build outputs
+dist/
+build/
+*.egg-info/
+# Logs
+*.log
+logs/
