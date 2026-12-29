@@ -1,17 +1,15 @@
 """Content fingerprinting: SHA-256 per file and per FastCDC chunk (FR-02).
 
-Files are hashed in 1 MiB blocks and never loaded whole into memory.
-Empty files are handled before calling the chunker because FastCDC returns
-no chunks for them.
+Whole-file SHA-256 hashing is streamed in 1 MiB blocks and never loads the
+entire file into memory. FastCDC content-defined chunking reads the file once
+and hashes each chunk individually. No memory guarantee is made for the
+FastCDC library itself — its internal buffering behaviour depends on the
+installed version and platform.
 
 The ``chunking_algorithm`` recorded in every :class:`Fingerprint` tells you
-whether FastCDC or the fixed-size fallback actually produced the chunks.
-This prevents silent algorithm substitution from invalidating research
-benchmarks (MVP hour 4).
-
-Whole-file SHA-256 hashing is streamed in 1 MiB blocks. No memory guarantee
-is made for the FastCDC library itself — its internal buffering behaviour
-depends on the installed version and platform.
+whether FastCDC or fixed-size chunking actually produced the chunks. This
+prevents silent algorithm substitution from invalidating research benchmarks
+(MVP hour 4).
 """
 
 from __future__ import annotations
@@ -120,25 +118,59 @@ def _parse_fastcdc_iterator(iterator) -> list[tuple[int, int]]:
     return chunks
 
 
-def _read_chunk(path: Path, offset: int, length: int) -> Chunk:
-    """Read one chunk from ``path`` and return a :class:`Chunk` with its hash.
+def _boundaries_cover_file(
+    boundaries: list[tuple[int, int]], size: int
+) -> bool:
+    """Validate raw (offset, length) descriptors against ``size``.
 
-    Raises :class:`UnstableFileError` if the read returns fewer bytes than
-    requested.
+    Checks: start at 0, no gaps, end at size, no negative offsets,
+    no zero/negative lengths, no boundary exceeding file size.
     """
-    with open(path, "rb") as fh:
-        fh.seek(offset)
-        data = fh.read(length)
-    if len(data) != length:
-        raise UnstableFileError(
-            f"Incomplete chunk read at offset {offset}: "
-            f"expected {length} bytes, got {len(data)}"
+    if size == 0:
+        return len(boundaries) == 0
+    if not boundaries:
+        return False
+
+    first_offset, first_length = boundaries[0]
+    if (
+        first_offset < 0
+        or first_length <= 0
+        or first_offset != 0
+        or first_offset + first_length > size
+    ):
+        return False
+
+    for (prev_offset, prev_length), (curr_offset, curr_length) in zip(
+        boundaries, boundaries[1:]
+    ):
+        if (
+            curr_offset < 0
+            or curr_length <= 0
+            or curr_offset != prev_offset + prev_length
+            or curr_offset + curr_length > size
+        ):
+            return False
+
+    last_offset, last_length = boundaries[-1]
+    if last_offset < 0 or last_length <= 0:
+        return False
+    return last_offset + last_length == size
+
+
+def _validate_parameters(
+    min_size: int, avg_size: int, max_size: int
+) -> None:
+    """Validate chunking parameters before any file processing."""
+    if not all(isinstance(v, int) for v in (min_size, avg_size, max_size)):
+        raise InvalidChunkParameterError(
+            f"Chunk sizes must be integers, got: "
+            f"min_size={min_size!r}, avg_size={avg_size!r}, max_size={max_size!r}"
         )
-    return Chunk(
-        offset=offset,
-        length=len(data),
-        sha256=hashlib.sha256(data).hexdigest(),
-    )
+    if not (0 < min_size <= avg_size <= max_size):
+        raise InvalidChunkParameterError(
+            f"Invalid chunk sizes: 0 < min_size({min_size}) <= "
+            f"avg_size({avg_size}) <= max_size({max_size}) required"
+        )
 
 
 def chunk_file(
@@ -147,6 +179,7 @@ def chunk_file(
     avg_size: int = 16 * 1024,
     max_size: int = 64 * 1024,
     require_fastcdc: bool = False,
+    use_fastcdc: bool = True,
 ) -> tuple[list[Chunk], str, str | None]:
     """Return content-defined chunks of ``path`` with SHA-256 per chunk.
 
@@ -156,17 +189,23 @@ def chunk_file(
     fixed-size was used, or ``None`` when FastCDC succeeded or was not
     applicable.
 
-    If FastCDC is unavailable or raises, the fixed-size fallback is used
-    unless ``require_fastcdc`` is ``True``, in which case
-    :class:`FastCDCUnavailableError` is raised instead of silently
-    substituting another algorithm.
+    The file is opened exactly once for chunk reading. FastCDC boundary
+    generation is separated from file reading so that storage errors
+    (UnstableFileError, PermissionError, etc.) never trigger algorithm
+    substitution or become FastCDC failures.
+
+    Parameters
+    ----------
+    require_fastcdc:
+        If True and FastCDC is unavailable or fails, raise
+        :class:`FastCDCUnavailableError` instead of falling back.
+    use_fastcdc:
+        If False, skip FastCDC entirely and use fixed-size chunking.
+        Useful for ablation benchmarks that need explicit algorithm
+        selection without simulating a library failure.
     """
-    # Validate chunking parameters up front.
-    if not (0 < min_size <= avg_size <= max_size):
-        raise InvalidChunkParameterError(
-            f"Invalid chunk sizes: 0 < min_size({min_size}) <= "
-            f"avg_size({avg_size}) <= max_size({max_size}) required"
-        )
+    # Validate parameters before any file access.
+    _validate_parameters(min_size, avg_size, max_size)
 
     size = path.stat().st_size
 
@@ -174,83 +213,80 @@ def chunk_file(
     if size == 0:
         return [], NOT_APPLICABLE, None
 
-    # FastCDC required but not installed.
-    if fastcdc is None:
+    # ------------------------------------------------------------------
+    # Stage 1: Generate raw (offset, length) boundaries.
+    # Only FastCDC availability/compatibility errors may trigger fallback.
+    # ------------------------------------------------------------------
+    raw_boundaries: list[tuple[int, int]] = []
+    algorithm = FIXED_SIZE
+    fallback_reason: str | None = None
+
+    if use_fastcdc and fastcdc is not None:
+        try:
+            iterator = fastcdc(str(path), min_size, avg_size, max_size)
+            raw_boundaries = _parse_fastcdc_iterator(iterator)
+            algorithm = FASTCDC
+        except Exception as exc:  # noqa: BLE001 - FastCDC is third-party API
+            if require_fastcdc:
+                raise FastCDCUnavailableError(
+                    f"FastCDC is required but failed: {exc}"
+                ) from exc
+            raw_boundaries = list(_fixed_chunks(size, avg_size))
+            algorithm = FIXED_SIZE
+            fallback_reason = f"fastcdc_error: {exc}"
+    elif use_fastcdc and fastcdc is None:
         if require_fastcdc:
             raise FastCDCUnavailableError(
                 "FastCDC is required but the fastcdc package is not installed"
             )
-        return (
-            [
-                _read_chunk(path, offset, length)
-                for offset, length in _fixed_chunks(size, avg_size)
-            ],
-            FIXED_SIZE,
-            "fastcdc_not_installed",
-        )
+        raw_boundaries = list(_fixed_chunks(size, avg_size))
+        algorithm = FIXED_SIZE
+        fallback_reason = "fastcdc_not_installed"
+    else:
+        # Explicit fixed-size selection (use_fastcdc=False).
+        raw_boundaries = list(_fixed_chunks(size, avg_size))
+        algorithm = FIXED_SIZE
+        fallback_reason = "user_selected_fixed_size"
 
-    # Try FastCDC first.
-    try:
-        iterator = fastcdc(str(path), min_size, avg_size, max_size)
-        raw_chunks = _parse_fastcdc_iterator(iterator)
-        return (
-            [_read_chunk(path, offset, length) for offset, length in raw_chunks],
-            FASTCDC,
-            None,
-        )
-    except Exception as exc:  # noqa: BLE001 - FastCDC is a third-party API
-        if require_fastcdc:
-            raise FastCDCUnavailableError(
-                f"FastCDC is required but failed: {exc}"
-            ) from exc
-        return (
-            [
-                _read_chunk(path, offset, length)
-                for offset, length in _fixed_chunks(size, avg_size)
-            ],
-            FIXED_SIZE,
-            f"fastcdc_error: {exc}",
-        )
+    # ------------------------------------------------------------------
+    # Stage 2: Validate ALL raw boundaries before reading any data.
+    # Reject malformed descriptors before they can cause large reads.
+    # ------------------------------------------------------------------
+    if not _boundaries_cover_file(raw_boundaries, size):
+        raise ValueError(f"Invalid chunk coverage for {path}")
+
+    # ------------------------------------------------------------------
+    # Stage 3: Open the file ONCE and read all chunks through one handle.
+    # File-reading errors propagate unchanged — they never trigger fallback.
+    # ------------------------------------------------------------------
+    chunks: list[Chunk] = []
+    with open(path, "rb") as fh:
+        for offset, length in raw_boundaries:
+            fh.seek(offset)
+            data = fh.read(length)
+            if len(data) != length:
+                raise UnstableFileError(
+                    f"Incomplete chunk read at offset {offset}: "
+                    f"expected {length} bytes, got {len(data)}"
+                )
+            chunks.append(
+                Chunk(
+                    offset=offset,
+                    length=len(data),
+                    sha256=hashlib.sha256(data).hexdigest(),
+                )
+            )
+
+    return chunks, algorithm, fallback_reason
 
 
 def chunks_cover_file(chunks: list[Chunk], size: int) -> bool:
-    """Validate that chunks start at 0, have no gaps, and end at ``size``.
-
-    Also rejects negative offsets, zero-length chunks, negative lengths,
-    and chunk boundaries that exceed the file size.
+    """Validate that :class:`Chunk` objects start at 0, have no gaps, and end
+    at ``size``. Also rejects negative offsets, zero-length chunks, negative
+    lengths, and chunk boundaries that exceed the file size.
     """
-    if size == 0:
-        return len(chunks) == 0
-    if not chunks:
-        return False
-
-    first = chunks[0]
-    if (
-        first.offset < 0
-        or first.length <= 0
-        or first.offset != 0
-        or first.offset + first.length > size
-    ):
-        return False
-
-    for prev, curr in zip(chunks, chunks[1:]):
-        if (
-            curr.offset < 0
-            or curr.length <= 0
-            or curr.offset != prev.offset + prev.length
-            or curr.offset + curr.length > size
-        ):
-            return False
-
-    last = chunks[-1]
-    if (
-        last.offset < 0
-        or last.length <= 0
-        or last.offset + last.length != size
-    ):
-        return False
-
-    return True
+    boundaries = [(c.offset, c.length) for c in chunks]
+    return _boundaries_cover_file(boundaries, size)
 
 
 def fingerprint_file(
@@ -259,6 +295,7 @@ def fingerprint_file(
     avg_size: int = 16 * 1024,
     max_size: int = 64 * 1024,
     require_fastcdc: bool = False,
+    use_fastcdc: bool = True,
 ) -> Fingerprint:
     """Return the full fingerprint (whole-file hash + chunk list) for ``path``.
 
@@ -277,6 +314,7 @@ def fingerprint_file(
         avg_size=avg_size,
         max_size=max_size,
         require_fastcdc=require_fastcdc,
+        use_fastcdc=use_fastcdc,
     )
 
     after = path.stat()
@@ -292,18 +330,7 @@ def fingerprint_file(
 
     size = before.st_size
 
-    # Validate chunk boundaries against the file size.
-    for chunk in chunks:
-        if (
-            chunk.offset < 0
-            or chunk.length <= 0
-            or chunk.offset + chunk.length > size
-        ):
-            raise ValueError(
-                f"Invalid chunk boundary: offset={chunk.offset}, "
-                f"length={chunk.length}, file_size={size}"
-            )
-
+    # Final safety net: validate chunk objects before returning.
     if not chunks_cover_file(chunks, size):
         raise ValueError(f"Invalid chunk coverage for {path}")
 

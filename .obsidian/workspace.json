@@ -13,7 +13,7 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "BUILD_STATUS.md",
+                "file": "SRS.md",
                 "mode": "source",
                 "source": false,
                 "backlinks": null,
@@ -21,7 +21,7 @@
                 "inlineTitle": null
               },
               "icon": "lucide-file",
-              "title": "BUILD_STATUS"
+              "title": "SRS"
             }
           }
         ]
@@ -102,7 +102,7 @@
             "state": {
               "type": "backlink",
               "state": {
-                "file": "BUILD_STATUS.md",
+                "file": "SRS.md",
                 "collapseAll": false,
                 "extraContext": false,
                 "sortOrder": "alphabetical",
@@ -121,7 +121,7 @@
             "state": {
               "type": "outgoing-link",
               "state": {
-                "file": "BUILD_STATUS.md",
+                "file": "SRS.md",
                 "linksCollapsed": false,
                 "unlinkedCollapsed": true
               },
@@ -164,7 +164,7 @@
             "state": {
               "type": "outline",
               "state": {
-                "file": "BUILD_STATUS.md",
+                "file": "SRS.md",
                 "followCursor": false,
                 "showSearch": false,
                 "searchQuery": ""
@@ -193,10 +193,12 @@
   },
   "active": "23902ae47ed9806d",
   "lastOpenFiles": [
+    "requirements.txt",
+    "PRD.md",
+    "BUILD_STATUS.md",
     "SRS.md",
     "README.md",
     "Statuses.md",
-    "BUILD_STATUS.md",
     "AC-01.md",
     "00_Map of Contents.md",
     "backupguard/__pycache__/hashing.cpython-311.pyc",
@@ -220,7 +222,6 @@
     "backupguard/__main__.py",
     "backupguard/cli.py",
     "backupguard/__init__.py",
-    "PRD.md",
     "MVP.md"
   ]
 }

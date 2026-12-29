@@ -40,8 +40,8 @@ Snapshot of what is implemented as of this commit.
 | Suite | Tests | Status |
 |-------|-------|--------|
 | `tests/test_storage.py` | 7 | Passing |
-| `tests/test_hashing.py` | 39 | Passing |
-| **Total** | **46** | **All passing** |
+| `tests/test_hashing.py` | 46 | Passing |
+| **Total** | **53** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 
@@ -53,11 +53,14 @@ Snapshot of what is implemented as of this commit.
 | FastCDC unavailable — strict mode raises exception | ✅ |
 | FastCDC execution failure — strict mode rejects fallback | ✅ |
 | Fixed-size fallback — correct algorithm and reason recorded | ✅ |
+| Explicit fixed-size selection (`use_fastcdc=False`) | ✅ |
 | Concurrent modification — `UnstableFileError` raised | ✅ |
 | Incomplete chunk read — `UnstableFileError` raised | ✅ |
-| Invalid parameters — `InvalidChunkParameterError` raised | ✅ |
-| Malformed boundaries — invalid chunks rejected | ✅ |
+| Invalid parameters (incl. non-integers) — `InvalidChunkParameterError` | ✅ |
+| Malformed boundaries — rejected before any chunk data read | ✅ |
 | Chunk coverage — no gaps, overlaps, missing bytes | ✅ |
+| File opened once for chunk reading (no per-chunk open) | ✅ |
+| File reading errors not converted to FastCDC failures | ✅ |
 | Large file (~1 MiB) — no memory blowup | ✅ |
 | Reproducibility — same file/config = identical fingerprints | ✅ |
 | Manifest compatibility — JSON-serialisable fields | ✅ |

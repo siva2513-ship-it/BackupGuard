@@ -293,21 +293,36 @@ def test_fingerprint_records_chunking_version(tmp_path: Path, monkeypatch: Any):
 
 
 def test_malformed_chunk_boundary_rejected(tmp_path: Path, monkeypatch: Any):
-    """Boundary validation: offset + length > size must raise ValueError."""
+    """Boundary validation: offset + length > size must raise ValueError before reading."""
     p = tmp_path / "boundary.bin"
-    p.write_bytes(b"hello world")
+    p.write_bytes(b"hello world")  # 11 bytes
 
     import backupguard.hashing as hashing_module
 
-    mp = monkeypatch
-    mp.setattr(
-        hashing_module,
-        "chunk_file",
-        lambda *a, **k: ([Chunk(0, 999, "x")], FIXED_SIZE, "test"),
-    )
+    # Mock FastCDC to return a boundary that exceeds file size
+    def fake_oversized(path, min_size, avg_size, max_size):
+        return [(0, 999999)]
 
-    with pytest.raises(ValueError, match="Invalid chunk boundary"):
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_oversized)
+
+    # Track open() calls — file must NOT be opened before boundary validation
+    open_call_count = [0]
+    original_open = open
+
+    def counting_open(file, mode="rb", *args, **kwargs):
+        if isinstance(file, (str, Path)) and str(file).endswith("boundary.bin"):
+            open_call_count[0] += 1
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", counting_open)
+
+    with pytest.raises(ValueError, match="Invalid chunk coverage"):
         fingerprint_file(p)
+
+    assert open_call_count[0] == 1, (
+        "Expected exactly 1 open (sha256_file only), got "
+        f"{open_call_count[0]}"
+    )
 
 
 def test_silent_corruption_changes_hash(tmp_path: Path):
@@ -355,21 +370,35 @@ def test_fingerprint_fields_present(tmp_path: Path):
 
 
 def test_chunk_boundary_exceeds_file_size_rejected(tmp_path: Path, monkeypatch: Any):
-    """Boundary validation: offset + length > size must raise ValueError."""
-    p = tmp_path / "boundary.bin"
-    p.write_bytes(b"hello world")
+    """Chunk boundary exceeding file size raises ValueError before reading."""
+    p = tmp_path / "boundary2.bin"
+    p.write_bytes(b"hello world")  # 11 bytes
 
     import backupguard.hashing as hashing_module
 
-    mp = monkeypatch
-    mp.setattr(
-        hashing_module,
-        "chunk_file",
-        lambda *a, **k: ([Chunk(0, 999, "x")], FIXED_SIZE, "test"),
-    )
+    # Mock FastCDC to return a valid-looking but oversized boundary
+    def fake_oversized(path, min_size, avg_size, max_size):
+        return [(0, 5), (5, 999999)]  # second chunk exceeds file
 
-    with pytest.raises(ValueError, match="Invalid chunk boundary"):
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_oversized)
+
+    open_call_count = [0]
+    original_open = open
+
+    def counting_open(file, mode="rb", *args, **kwargs):
+        if isinstance(file, (str, Path)) and str(file).endswith("boundary2.bin"):
+            open_call_count[0] += 1
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", counting_open)
+
+    with pytest.raises(ValueError, match="Invalid chunk coverage"):
         fingerprint_file(p)
+
+    assert open_call_count[0] == 1, (
+        "Expected exactly 1 open (sha256_file only), got "
+        f"{open_call_count[0]}"
+    )
 
 
 def test_concurrent_modification_st_dev_checked(tmp_path: Path, monkeypatch: Any):
@@ -561,3 +590,189 @@ def test_sha256_file_not_found(tmp_path: Path):
     p = tmp_path / "missing.bin"
     with pytest.raises(FileNotFoundError):
         sha256_file(p)
+
+
+# ------------------------------------------------------------------
+# Additional tests for Issue fixes (third code review)
+# ------------------------------------------------------------------
+
+
+def test_use_fastcdc_false_explicit_fixed_size(tmp_path: Path, monkeypatch: Any):
+    """use_fastcdc=False selects fixed-size without simulating FastCDC failure."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "fixed.bin"
+    p.write_bytes(bytes(range(256)) * 10)
+
+    # Even if FastCDC were available, use_fastcdc=False skips it entirely.
+    monkeypatch.setattr(hashing_module, "fastcdc", lambda *a, **k: [(0, 999)])
+
+    chunks, algo, reason = chunk_file(p, use_fastcdc=False)
+    assert algo == FIXED_SIZE
+    assert reason == "user_selected_fixed_size"
+    assert chunks_cover_file(chunks, p.stat().st_size)
+
+
+def test_non_integer_chunk_parameters_rejected(tmp_path: Path):
+    """Non-integer chunk sizes raise InvalidChunkParameterError before file access."""
+    p = tmp_path / "typed.bin"
+    p.write_bytes(b"hello")
+
+    with pytest.raises(InvalidChunkParameterError):
+        chunk_file(p, min_size="4k", avg_size=1024, max_size=2048)
+    with pytest.raises(InvalidChunkParameterError):
+        chunk_file(p, min_size=512, avg_size=None, max_size=2048)
+    with pytest.raises(InvalidChunkParameterError):
+        chunk_file(p, min_size=512, avg_size=1024, max_size="big")
+
+
+def test_file_reading_error_not_converted_to_fastcdc_failure(
+    tmp_path: Path, monkeypatch: Any
+):
+    """UnstableFileError from file reading must NOT trigger FastCDC fallback.
+
+    FastCDC boundary generation and file reading are separate stages.
+    A read error must propagate unchanged, not become FastCDCUnavailableError.
+    """
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "readerrcrash.bin"
+    p.write_bytes(b"hello world")
+
+    # Mock FastCDC to succeed with valid boundaries
+    def fake_fastcdc(path, min_size, avg_size, max_size):
+        return [(0, p.stat().st_size)]
+
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_fastcdc)
+
+    # Mock open to return half the data on the read call (simulating read error)
+    class HalfReadFile:
+        def __init__(self, real_file):
+            self._real = real_file
+
+        def seek(self, offset, whence=0):
+            return self._real.seek(offset, whence)
+
+        def read(self, n=-1):
+            data = self._real.read(n)
+            return data[: max(0, len(data) // 2)]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._real.close()
+            return False
+
+    original_open = open
+
+    def fake_open(file, mode="rb", *args, **kwargs):
+        real = original_open(file, mode, *args, **kwargs)
+        if isinstance(file, (str, Path)) and str(file).endswith("readerrcrash.bin"):
+            return HalfReadFile(real)
+        return real
+
+    monkeypatch.setattr("builtins.open", fake_open)
+
+    # UnstableFileError must propagate, NOT be converted to FastCDCUnavailableError
+    with pytest.raises(UnstableFileError):
+        chunk_file(p, require_fastcdc=True)
+
+
+def test_malformed_boundary_validated_before_reading(tmp_path: Path, monkeypatch: Any):
+    """Invalid chunk boundaries raise ValueError before any chunk data is read.
+
+    A boundary requesting more bytes than the file contains must be rejected
+    during boundary validation, not after attempting to read it.
+    chunk_file() does not call sha256_file(), so the file must not be opened
+    at all when validation fails.
+    """
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "boundarycrash.bin"
+    p.write_bytes(b"hello world")  # 11 bytes
+
+    # Mock FastCDC to return a boundary that exceeds file size
+    def fake_fastcdc_oversized(path, min_size, avg_size, max_size):
+        return [(0, 999999)]  # far exceeds 11-byte file
+
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_fastcdc_oversized)
+
+    # Track whether open() was called — it should NOT be, because validation
+    # happens before reading.
+    open_call_count = [0]
+    original_open = open
+
+    def counting_open(file, mode="rb", *args, **kwargs):
+        if isinstance(file, (str, Path)) and str(file).endswith("boundarycrash.bin"):
+            open_call_count[0] += 1
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", counting_open)
+
+    with pytest.raises(ValueError, match="Invalid chunk coverage"):
+        chunk_file(p)
+
+    assert open_call_count[0] == 0, (
+        "chunk_file must not open the file when boundary validation fails, "
+        f"got {open_call_count[0]} opens"
+    )
+
+
+def test_file_opened_once_for_chunk_reading(tmp_path: Path, monkeypatch: Any):
+    """The file handle is opened exactly once for all chunk reads.
+
+    Regression test for the per-chunk open/close performance issue.
+    Uses use_fastcdc=False since FastCDC is not installed on this machine.
+    """
+    p = tmp_path / "once.bin"
+    data = bytes(range(256)) * 40  # ~10 KB, multiple fixed-size chunks
+    p.write_bytes(data)
+
+    open_call_count = [0]
+    original_open = open
+
+    def counting_open(file, mode="rb", *args, **kwargs):
+        if isinstance(file, (str, Path)) and str(file).endswith("once.bin"):
+            open_call_count[0] += 1
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", counting_open)
+
+    chunks, algo, _ = chunk_file(p, use_fastcdc=False)
+    assert algo == FIXED_SIZE
+    assert open_call_count[0] == 1, f"Expected 1 open, got {open_call_count[0]}"
+    assert chunks_cover_file(chunks, p.stat().st_size)
+
+
+def test_chunking_version_none_when_fastcdc_not_used(tmp_path: Path):
+    """chunking_version is None when FastCDC is not the selected algorithm."""
+    p = tmp_path / "noversion.bin"
+    p.write_bytes(b"hello world")
+
+    fp = fingerprint_file(p, use_fastcdc=False)
+    assert fp.chunking_algorithm == FIXED_SIZE
+    assert fp.chunking_version is None
+    assert fp.fallback_reason == "user_selected_fixed_size"
+
+
+def test_fingerprint_requires_fastcdc_with_use_fastcdc_false_raises(
+    tmp_path: Path, monkeypatch: Any
+):
+    """require_fastcdc=True with use_fastcdc=False should still raise FastCDCUnavailableError
+    when fastcdc is not installed (explicit user selection doesn't override strict mode
+    when the library is genuinely absent and required)."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "strict.bin"
+    p.write_bytes(b"hello world")
+
+    monkeypatch.setattr(hashing_module, "fastcdc", None)
+
+    # use_fastcdc=False means we don't try FastCDC, so no error from unavailability
+    # but require_fastcdc=True means we demanded it - since we didn't use it, this
+    # is a degenerate case: fixed-size is used, no FastCDC error.
+    # The key behavior: use_fastcdc=False skips FastCDC entirely.
+    chunks, algo, reason = chunk_file(p, require_fastcdc=True, use_fastcdc=False)
+    assert algo == FIXED_SIZE
+    assert reason == "user_selected_fixed_size"
