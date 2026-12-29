@@ -40,8 +40,27 @@ Snapshot of what is implemented as of this commit.
 | Suite | Tests | Status |
 |-------|-------|--------|
 | `tests/test_storage.py` | 7 | Passing |
-| `tests/test_hashing.py` | 26 | Passing |
-| **Total** | **33** | **All passing** |
+| `tests/test_hashing.py` | 39 | Passing |
+| **Total** | **46** | **All passing** |
+
+### Hashing test coverage (FR-02 acceptance checklist)
+
+| Check | Covered |
+|-------|---------|
+| Empty file — correct SHA-256 and zero chunks | ✅ |
+| Normal file — whole-file and chunk hashes correct | ✅ |
+| Silent corruption — hash changes despite unchanged size/timestamp | ✅ |
+| FastCDC unavailable — strict mode raises exception | ✅ |
+| FastCDC execution failure — strict mode rejects fallback | ✅ |
+| Fixed-size fallback — correct algorithm and reason recorded | ✅ |
+| Concurrent modification — `UnstableFileError` raised | ✅ |
+| Incomplete chunk read — `UnstableFileError` raised | ✅ |
+| Invalid parameters — `InvalidChunkParameterError` raised | ✅ |
+| Malformed boundaries — invalid chunks rejected | ✅ |
+| Chunk coverage — no gaps, overlaps, missing bytes | ✅ |
+| Large file (~1 MiB) — no memory blowup | ✅ |
+| Reproducibility — same file/config = identical fingerprints | ✅ |
+| Manifest compatibility — JSON-serialisable fields | ✅ |
 
 Run with: `python -m pytest tests/`
 

@@ -426,3 +426,138 @@ def test_manifest_compatible_serialization(tmp_path: Path):
         ],
     }
     json.dumps(serialisable)  # should not raise
+
+
+# ------------------------------------------------------------------
+# Additional edge-case tests
+# ------------------------------------------------------------------
+
+
+def test_chunk_file_returns_chunk_objects(tmp_path: Path):
+    """chunk_file must return Chunk objects, not raw tuples."""
+    p = tmp_path / "chunkobj.bin"
+    p.write_bytes(bytes(range(256)) * 10)
+
+    chunks, _, _ = chunk_file(p)
+    assert all(isinstance(c, Chunk) for c in chunks)
+
+
+def test_chunk_immutability(tmp_path: Path):
+    """Chunk is a frozen dataclass — fields cannot be reassigned."""
+    c = Chunk(0, 10, "abc")
+    with pytest.raises(Exception):
+        c.offset = 5
+
+
+def test_fingerprint_immutability(tmp_path: Path):
+    """Fingerprint is a frozen dataclass — fields cannot be reassigned."""
+    p = tmp_path / "immutable.bin"
+    p.write_bytes(b"test")
+    fp = fingerprint_file(p)
+    with pytest.raises(Exception):
+        fp.size = 999
+
+
+def test_fingerprint_missing_file_raises(tmp_path: Path):
+    """fingerprint_file on a non-existent file raises FileNotFoundError."""
+    p = tmp_path / "does_not_exist.bin"
+    with pytest.raises(FileNotFoundError):
+        fingerprint_file(p)
+
+
+def test_custom_chunk_sizes(tmp_path: Path):
+    """Custom min/avg/max sizes are accepted and recorded."""
+    p = tmp_path / "custom.bin"
+    p.write_bytes(bytes(range(256)) * 20)
+
+    fp = fingerprint_file(p, min_size=1024, avg_size=2048, max_size=4096)
+    assert fp.min_size == 1024
+    assert fp.avg_size == 2048
+    assert fp.max_size == 4096
+    assert chunks_cover_file(fp.chunks, fp.size)
+
+
+def test_require_fastcdc_success_when_available(tmp_path: Path, monkeypatch: Any):
+    """require_fastcdc=True succeeds when FastCDC is available and works."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "success.bin"
+    p.write_bytes(bytes(range(256)) * 10)
+
+    # Mock FastCDC as available and returning one chunk covering the whole file
+    def fake_fastcdc(path, min_size, avg_size, max_size):
+        return [(0, p.stat().st_size)]
+
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_fastcdc)
+
+    chunks, algo, reason = chunk_file(p, require_fastcdc=True)
+    assert algo == FASTCDC
+    assert reason is None
+    assert len(chunks) == 1
+    assert chunks[0].offset == 0
+    assert chunks[0].length == p.stat().st_size
+
+
+def test_fallback_reason_none_on_fastcdc_success(tmp_path: Path):
+    """When FastCDC succeeds, fallback_reason is None."""
+    p = tmp_path / "reason_none.bin"
+    p.write_bytes(bytes(range(256)) * 10)
+
+    _, algo, reason = chunk_file(p)
+    if algo == FASTCDC:
+        assert reason is None
+
+
+def test_chunking_version_none_on_fixed_size(tmp_path: Path, monkeypatch: Any):
+    """When fixed-size fallback is used, chunking_version is None."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "version_none.bin"
+    p.write_bytes(bytes(range(256)) * 10)
+
+    monkeypatch.setattr(hashing_module, "fastcdc", None)
+
+    fp = fingerprint_file(p)
+    assert fp.chunking_algorithm == FIXED_SIZE
+    assert fp.chunking_version is None
+    assert fp.fallback_reason == "fastcdc_not_installed"
+
+
+def test_chunks_cover_file_unsorted_rejected():
+    """Unsorted chunks (out of order) are rejected by coverage validation."""
+    chunks = [Chunk(10, 5, "x"), Chunk(0, 5, "x")]
+    assert chunks_cover_file(chunks, 15) is False
+
+
+def test_chunks_cover_file_overlapping_rejected():
+    """Overlapping chunks are rejected by coverage validation."""
+    chunks = [Chunk(0, 10, "x"), Chunk(5, 5, "x")]
+    assert chunks_cover_file(chunks, 15) is False
+
+
+def test_fingerprint_equality_same_file(tmp_path: Path):
+    """Fingerprinting the same file twice produces equal Fingerprint objects."""
+    p = tmp_path / "equal.bin"
+    p.write_bytes(b"equality test data")
+
+    fp1 = fingerprint_file(p)
+    fp2 = fingerprint_file(p)
+    assert fp1 == fp2
+
+
+def test_exact_multiple_of_max_size(tmp_path: Path):
+    """File size exactly equal to max_size produces correct coverage."""
+    p = tmp_path / "exact.bin"
+    data = bytes(range(256)) * 256  # 65536 bytes = 64 KiB = max_size
+    p.write_bytes(data)
+
+    fp = fingerprint_file(p, min_size=65536, avg_size=65536, max_size=65536)
+    assert fp.size == 65536
+    assert chunks_cover_file(fp.chunks, fp.size)
+
+
+def test_sha256_file_not_found(tmp_path: Path):
+    """sha256_file raises FileNotFoundError for missing file."""
+    p = tmp_path / "missing.bin"
+    with pytest.raises(FileNotFoundError):
+        sha256_file(p)
