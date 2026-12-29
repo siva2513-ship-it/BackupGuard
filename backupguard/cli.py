@@ -14,7 +14,7 @@ from typing import List, Optional
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="backupguard",
-        description="BackupGuard — Silent-Corruption Backup Verifier",
+        description="BackupGuard - Silent-Corruption Backup Verifier",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -67,23 +67,23 @@ def _dispatch(args: argparse.Namespace) -> int:
     if command == "backup":
         from .backup import run_backup
 
-        return run_backup(args)
+        return int(run_backup(args))
     if command == "verify":
         from .verify import run_verify
 
-        return run_verify(args)
+        return int(run_verify(args))
     if command == "restore":
         from .restore import run_restore
 
-        return run_restore(args)
+        return int(run_restore(args))
     if command == "benchmark":
         from .benchmark import run_benchmark
 
-        return run_benchmark(args)
+        return int(run_benchmark(args))
     if command == "dashboard":
         from .dashboard import run_dashboard
 
-        return run_dashboard(args)
+        return int(run_dashboard(args))
 
     raise AssertionError(f"unhandled command: {command}")
 

@@ -10,21 +10,81 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import stat
 import tempfile
+import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, TypeVar
 
 from .status import MISSING, NOT_VERIFIED, PERMISSION_DENIED, UNREACHABLE
 
 
 MARKER_FILE = ".backupguard-store.json"
 TEMP_PREFIX = ".backupguard-tmp-"  # unfinished writes; never listed as objects
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+# Path components Windows cannot store under exactly the given name.
+_BAD_WINDOWS_NAME = re.compile(
+    r'[<>:"|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+    re.IGNORECASE,
+)
+
+
+_T = TypeVar("_T")
+
+
+def retry_if_in_use(operation: Callable[[], _T]) -> _T:
+    """Run ``operation``, waiting briefly if the file is in use on Windows.
+
+    Windows refuses to replace a file while another process reads it, and to
+    open it while it is being replaced. Both look like PermissionError and
+    clear within milliseconds; a real permission problem still raises.
+    """
+    delay = 0.005
+    while os.name == "nt" and delay < 1:  # about 1.3 s in total
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(delay)
+            delay *= 2
+    return operation()
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Write JSON atomically: temp file, fsync, os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=TEMP_PREFIX)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+            json.dump(data, tmp, indent=2)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        retry_if_in_use(lambda: os.replace(tmp_name, path))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass  # keep the original error
+        raise
+
+
+def _long_path(path: Path) -> Path:
+    """Return ``path`` in the form Windows accepts beyond 260 characters."""
+    if os.name != "nt":
+        return path
+    full = os.path.abspath(path)
+    if full.startswith("\\\\?\\"):
+        return Path(full)
+    if full.startswith("\\\\"):  # network share
+        return Path("\\\\?\\UNC\\" + full[2:])
+    return Path("\\\\?\\" + full)
 
 
 @dataclass(frozen=True)
@@ -133,6 +193,7 @@ class LocalDirStore(Store):
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root)
         self.marker_path = self.root / MARKER_FILE
+        self._base = _long_path(self.root)  # used for all file access
         self._store_id: Optional[str] = None
 
     # ------------------------------------------------------------------ setup
@@ -140,7 +201,7 @@ class LocalDirStore(Store):
     def _load_store_id(self) -> Optional[str]:
         """Return the ID in the marker file, or ``None`` if it is not valid."""
         try:
-            data = json.loads(self.marker_path.read_text(encoding="utf-8"))
+            data = json.loads((self._base / MARKER_FILE).read_text(encoding="utf-8"))
         except (ValueError, OSError):  # ValueError: bad JSON or bad UTF-8
             return None
         store_id = data.get("store_id") if isinstance(data, dict) else None
@@ -156,14 +217,24 @@ class LocalDirStore(Store):
         """Create the store root and write the marker file if missing.
 
         An unreadable marker is an error: replacing it would give an existing
-        store a new identity.
+        store a new identity. So is a marker this object has already seen
+        going missing: the drive was unplugged.
         """
+        marker_path = self._base / MARKER_FILE
+        if self.store_id is not None:
+            self._require_reachable()
+            return self.info()
+        try:
+            with self._translate_errors(str(self.root)):
+                self._base.mkdir(parents=True, exist_ok=True)
+                exists = marker_path.exists()
+        except ObjectNotFound as exc:  # the drive itself is absent
+            raise StoreUnreachable(f"store location not available: {self.root}") from exc
         with self._translate_errors(str(self.root)):
-            self.root.mkdir(parents=True, exist_ok=True)
-            if not self.marker_path.exists():
+            if not exists:
                 store_id = secrets.token_hex(16)
                 marker = {"store_id": store_id, "kind": "local", "root": str(self.root)}
-                self._atomic_write_json(self.marker_path, marker)
+                atomic_write_json(marker_path, marker)
                 self._store_id = store_id
         self._require_reachable()
         return self.info()
@@ -196,7 +267,7 @@ class LocalDirStore(Store):
             yield
         except PermissionError as exc:
             raise StorePermissionDenied(f"permission denied: {what}: {exc}") from exc
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, NotADirectoryError) as exc:
             raise ObjectNotFound(f"not found: {what}") from exc
         except OSError as exc:
             raise StoreError(f"store I/O error: {what}: {exc}") from exc
@@ -219,20 +290,29 @@ class LocalDirStore(Store):
             raise
 
     def _object_path(self, relative_path: str) -> Path:
-        """Resolve ``relative_path``, rejecting anything outside the store."""
+        """Resolve ``relative_path``, rejecting anything outside the store.
+
+        Only canonical ``a/b/c`` paths are accepted, so the path an object is
+        stored under is always the path :meth:`list` returns.
+        """
         path = Path(relative_path)
         if (
             not path.parts
             or path.anchor
             or ".." in path.parts
+            or path.as_posix() != relative_path
             or "\0" in relative_path
-            or (os.name == "nt" and ":" in relative_path)  # alternate data streams
+            or (os.name == "nt" and any(map(_BAD_WINDOWS_NAME.search, path.parts)))
         ):
             raise InvalidObjectPath(f"invalid object path: {relative_path!r}")
-        target = self.root / path
-        if os.path.normcase(target) == os.path.normcase(self.marker_path):
+        if os.path.normcase(relative_path) == os.path.normcase(MARKER_FILE):
             raise InvalidObjectPath(f"reserved object path: {relative_path!r}")
-        return target
+        return self._base / path
+
+    @staticmethod
+    def _require_file(target: Path, relative_path: str) -> None:
+        if target.is_dir():  # opening one is a PermissionError on Windows
+            raise ObjectNotFound(f"not a file: {relative_path}")
 
     @staticmethod
     def _to_object(relative_path: str, st: os.stat_result) -> StoreObject:
@@ -240,7 +320,8 @@ class LocalDirStore(Store):
             path=relative_path,
             size=st.st_size,
             version_id=str(st.st_mtime_ns),
-            last_modified=datetime.fromtimestamp(st.st_mtime_ns / 1e9, tz=timezone.utc),
+            # fromtimestamp() fails before 1970 on Windows
+            last_modified=_EPOCH + timedelta(microseconds=st.st_mtime_ns // 1000),
         )
 
     def put(self, relative_path: str, local_file: Path) -> StoreObject:
@@ -310,7 +391,7 @@ class LocalDirStore(Store):
     def list(self, prefix: str = "") -> list[StoreObject]:
         """List every file whose path starts with ``prefix``, sorted by path."""
         folder = prefix.rpartition("/")[0]
-        base = self._object_path(folder) if folder else self.root
+        base = self._object_path(folder) if folder else self._base
         objects: list[StoreObject] = []
 
         def fail(exc: OSError) -> None:
@@ -321,9 +402,9 @@ class LocalDirStore(Store):
                 for dirpath, _, names in os.walk(base, onerror=fail):
                     for name in names:
                         path = Path(dirpath, name)
-                        rel = path.relative_to(self.root).as_posix()
+                        rel = path.relative_to(self._base).as_posix()
                         if (
-                            path == self.marker_path
+                            rel == MARKER_FILE
                             or name.startswith(TEMP_PREFIX)
                             or not rel.startswith(prefix)
                         ):
@@ -339,6 +420,7 @@ class LocalDirStore(Store):
             raise ValueError(f"invalid range: offset={offset}, length={length}")
         target = self._object_path(relative_path)
         with self._access(relative_path):
+            self._require_file(target, relative_path)
             with open(target, "rb") as fh:
                 fh.seek(offset)
                 return fh.read(length)
@@ -346,23 +428,5 @@ class LocalDirStore(Store):
     def get(self, relative_path: str) -> bytes:
         target = self._object_path(relative_path)
         with self._access(relative_path):
+            self._require_file(target, relative_path)
             return target.read_bytes()
-
-    # ------------------------------------------------------------------ internals
-
-    @staticmethod
-    def _atomic_write_json(path: Path, data: dict) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=TEMP_PREFIX)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as tmp:
-                json.dump(data, tmp, indent=2)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(tmp_name, path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except FileNotFoundError:
-                pass
-            raise

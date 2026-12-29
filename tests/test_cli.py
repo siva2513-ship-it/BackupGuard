@@ -33,3 +33,10 @@ def test_missing_dependency_is_not_hidden(monkeypatch):
     monkeypatch.setitem(sys.modules, "backupguard.benchmark", module)
     with pytest.raises(ModuleNotFoundError, match="boto3"):
         main(["benchmark"])
+
+
+def test_help_is_ascii(capsys):
+    """Help must print on consoles that cannot encode other characters."""
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    assert capsys.readouterr().out.isascii()

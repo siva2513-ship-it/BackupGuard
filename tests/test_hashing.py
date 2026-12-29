@@ -1061,3 +1061,36 @@ def test_file_truncated_to_empty_is_not_a_fastcdc_failure(
 
     with pytest.raises(UnstableFileError):
         chunk_file(p, require_fastcdc=True)
+
+
+def test_folder_is_not_fingerprinted_as_empty_file(tmp_path: Path):
+    with pytest.raises(OSError):
+        fingerprint_file(tmp_path)
+
+
+def test_unreadable_empty_file_raises(tmp_path: Path, monkeypatch: Any):
+    p = tmp_path / "locked.bin"
+    p.write_bytes(b"")
+
+    def denied(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("builtins.open", denied)
+    with pytest.raises(PermissionError):
+        fingerprint_file(p)
+
+
+def test_os_error_caused_by_shrinking_file_is_unstable(tmp_path: Path, monkeypatch: Any):
+    """Windows reports mapping a shrinking file as "not enough memory"."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "shrinking.bin"
+    p.write_bytes(b"hello world")
+
+    def shrinking_fastcdc(path, min_size, avg_size, max_size):
+        p.write_bytes(b"hi")
+        raise OSError(12, "Not enough memory resources are available")
+
+    monkeypatch.setattr(hashing_module, "fastcdc", shrinking_fastcdc)
+    with pytest.raises(UnstableFileError):
+        fingerprint_file(p)

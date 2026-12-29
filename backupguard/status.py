@@ -39,6 +39,7 @@ NOT_VERIFIED = "NOT_VERIFIED"
 SOURCE_DELETED = "SOURCE_DELETED"
 ORPHANED = "ORPHANED"
 
+# Job state (AC-14), not a check result: a Finding cannot carry it.
 INTERRUPTED = "INTERRUPTED"
 
 
@@ -74,6 +75,11 @@ class Finding:
     chunk_id: Optional[str] = None
     byte_range: Optional[str] = None
     bytes_read: int = 0
+
+    def __post_init__(self) -> None:
+        # A misspelled status would belong to no group and look like no problem.
+        if self.status not in ALL_STATUSES:
+            raise ValueError(f"unknown status: {self.status!r}")
 
     def is_healthy(self) -> bool:
         return self.status in HEALTHY

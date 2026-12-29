@@ -23,6 +23,7 @@ from backupguard.storage import (
     StoreError,
     StorePermissionDenied,
     StoreUnreachable,
+    retry_if_in_use,
 )
 
 
@@ -178,7 +179,8 @@ def test_initialize_keeps_existing_identity(filled: LocalDirStore):
     assert LocalDirStore(filled.root).initialize().store_id == filled.store_id
 
 
-@pytest.mark.parametrize("path", ["", ".", "../x", "data/../../x", "/x", MARKER_FILE])
+@pytest.mark.parametrize("path", ["", ".", "../x", "data/../../x", "/x", MARKER_FILE,
+             "a//x", "./x", "a/x/"])
 def test_invalid_paths_rejected(filled: LocalDirStore, tmp_path: Path, path: str):
     for operation in (
         lambda: filled.put(path, tmp_path / "source.txt"),
@@ -192,7 +194,8 @@ def test_invalid_paths_rejected(filled: LocalDirStore, tmp_path: Path, path: str
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
-@pytest.mark.parametrize("path", ["C:/x", "C:x", "..\\x", "data/file.txt:stream"])
+@pytest.mark.parametrize("path", ["C:/x", "C:x", "..\\x", "data/file.txt:stream",
+             "a\\\\x", "a/NUL", "con.txt", "a/x.", "a /x", "a?"])
 def test_invalid_windows_paths_rejected(filled: LocalDirStore, path: str):
     with pytest.raises(InvalidObjectPath):
         filled.get(path)
@@ -265,3 +268,55 @@ def test_head_on_folder_returns_none(filled: LocalDirStore):
 def test_negative_range_rejected(filled: LocalDirStore, offset: int, length: int):
     with pytest.raises(ValueError):
         filled.get_range("data/file.txt", offset, length)
+
+
+def test_reinitialize_does_not_replace_unplugged_store(filled: LocalDirStore, tmp_path: Path):
+    shutil.move(filled.root, tmp_path / "unplugged")
+    with pytest.raises(StoreUnreachable):
+        filled.initialize()
+    assert not filled.root.exists()
+
+
+def test_absent_drive_is_unreachable(tmp_path: Path, monkeypatch):
+    def absent(self, *args, **kwargs):
+        raise FileNotFoundError("no such drive")
+
+    monkeypatch.setattr(Path, "mkdir", absent)
+    with pytest.raises(StoreUnreachable):
+        LocalDirStore(tmp_path / "store").initialize()
+
+
+def test_paths_longer_than_260_characters(filled: LocalDirStore, tmp_path: Path):
+    path = "/".join(["d" * 60] * 5) + "/file.txt"
+    stored = filled.put(path, tmp_path / "source.txt")
+    assert filled.head(path) == stored
+    assert filled.get(path) == b"hello"
+    assert filled.list("ddd") == [stored]
+
+
+def test_file_dated_before_1970(filled: LocalDirStore):
+    os.utime(filled.root / "data" / "file.txt", ns=(-10**18, -10**18))
+    stored = filled.head("data/file.txt")
+    assert stored is not None and stored.last_modified.year == 1938
+    assert filled.list() == [stored]
+
+
+def test_reading_a_folder_is_not_found(filled: LocalDirStore):
+    with pytest.raises(ObjectNotFound):
+        filled.get("data")
+    with pytest.raises(ObjectNotFound):
+        filled.get_range("data", 0, 1)
+    assert filled.head("data/file.txt/x") is None
+
+
+def test_real_permission_error_is_not_retried_forever(monkeypatch):
+    calls = []
+
+    def denied():
+        calls.append(1)
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("backupguard.storage.time.sleep", lambda seconds: None)
+    with pytest.raises(PermissionError):
+        retry_if_in_use(denied)
+    assert 1 <= len(calls) < 20

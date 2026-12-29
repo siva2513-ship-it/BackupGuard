@@ -2,7 +2,7 @@
 
 **Version:** 2.2 | **Date:** 2026-12-29
 **Plan:** 24 working hours over two days, inside the 48-hour challenge
-**Status:** Planned. No block has been built.
+**Status:** Hours 1–6 built; see `BUILD_STATUS.md`.
 
 `SRS.md` defines the requirement (FR, NFR) and acceptance (AC) IDs. `ARCHITECTURE.md` defines the design.
 

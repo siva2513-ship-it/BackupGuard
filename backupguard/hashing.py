@@ -18,22 +18,18 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterable, Iterator
 
 try:
     from fastcdc import fastcdc
 except ImportError:  # pragma: no cover - fallback only if fastcdc is absent
-    fastcdc = None  # type: ignore[assignment]
+    fastcdc = None
 
 try:
-    from importlib.metadata import version, PackageNotFoundError
-
-    try:
-        FASTCDC_VERSION = version("fastcdc")
-    except PackageNotFoundError:
-        FASTCDC_VERSION = None
-except ImportError:  # pragma: no cover - Python < 3.8
+    FASTCDC_VERSION: str | None = version("fastcdc")
+except PackageNotFoundError:
     FASTCDC_VERSION = None
 
 BLOCK_SIZE = 1024 * 1024  # 1 MiB
@@ -81,10 +77,13 @@ class Fingerprint:
     ``chunking_version`` records the installed FastCDC package version
     (or None when not applicable / unavailable).
     The chunking parameters are stored for reproducibility.
+    ``mtime_ns`` is the modification time captured during fingerprinting so
+    the manifest can reference a single authoritative timestamp.
     """
 
     path: str
     size: int
+    mtime_ns: int
     sha256: str
     chunks: list[Chunk]
     chunking_algorithm: str
@@ -116,7 +115,7 @@ def _fixed_chunks(size: int, avg_size: int) -> Iterator[tuple[int, int]]:
         offset += length
 
 
-def _parse_fastcdc_iterator(iterator) -> list[tuple[int, int]]:
+def _parse_fastcdc_iterator(iterator: Iterable[Any]) -> list[tuple[int, int]]:
     """Normalise FastCDC output into (offset, length) pairs."""
     chunks: list[tuple[int, int]] = []
     for c in iterator:
@@ -267,8 +266,12 @@ def _chunk_and_hash(
     before = path.stat()
     size = before.st_size
 
-    # Empty file: no chunking algorithm was executed.
+    # Empty file: no chunking algorithm was executed. Opening it still rejects
+    # folders (size 0 on Windows) and files that cannot be read.
     if size == 0:
+        with open(path, "rb") as fh:
+            if fh.read(1):
+                raise UnstableFileError(f"File changed during fingerprinting: {path}")
         return [], NOT_APPLICABLE, None, hashlib.sha256().hexdigest()
 
     # ------------------------------------------------------------------
@@ -286,7 +289,10 @@ def _chunk_and_hash(
             algorithm = FASTCDC
         except (OSError, MemoryError, UnstableFileError):
             # Storage and memory errors must never trigger algorithm
-            # substitution or become FastCDC failures.
+            # substitution or become FastCDC failures. But mapping a file that
+            # is shrinking fails with "not enough memory" on Windows, so check
+            # whether the file is the real cause.
+            _raise_if_changed(path, before)
             raise
         except Exception as exc:  # noqa: BLE001 - FastCDC is third-party API
             # A file truncated to empty makes FastCDC fail; blame the file.
@@ -422,6 +428,7 @@ def fingerprint_file(
     return Fingerprint(
         path=str(path),
         size=size,
+        mtime_ns=before.st_mtime_ns,
         sha256=file_sha,
         chunks=chunks,
         chunking_algorithm=algorithm,

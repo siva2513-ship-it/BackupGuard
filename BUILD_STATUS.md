@@ -18,7 +18,8 @@ Snapshot of what is implemented as of this commit.
 - Version ID from `mtime_ns`; never overwrites existing objects
 - `UNREACHABLE` when the marker is missing, invalid, or belongs to another store; every operation checks it
 - Errors are `StoreError` subclasses carrying the status to report (`UNREACHABLE`, `PERMISSION_DENIED`, `MISSING`)
-- Object paths that leave the store or name the marker file are rejected
+- Object paths that leave the store, are not canonical `a/b/c`, or that Windows cannot store are rejected
+- Paths longer than 260 characters work on Windows
 
 ### `backupguard/hashing.py` (FR-02 — complete)
 - `sha256_file()` — streamed in 1 MiB blocks, never loads whole file
@@ -38,10 +39,22 @@ Snapshot of what is implemented as of this commit.
 ### `backupguard/manifest.py` (FR-03 — complete)
 - `build_manifest()` — versioned manifest from fingerprints, signed with HMAC-SHA256
 - `verify_manifest()` — signature verification, dataset id check, rollback protection
+- `verify_chain()` — sequential version validation, full hash-chain verification
+- `sign_pointer()` / `verify_pointer()` — authenticated `latest.json` with HMAC
 - `write_manifest()` — atomic write to `v{NNNNNN}.json`, never overwrites existing
-- `write_pointer()` / `read_pointer()` — `latest.json` atomic pointer to newest manifest
-- `manifest_hash()` — SHA-256 of canonical manifest JSON for chain integrity
-- Custom exceptions: `ManifestInvalid`, `ManifestUnknownKey`, `ManifestForeignDataset`, `ManifestRollback`, `ManifestMissingPointer`
+- `ManifestStore.publish()` — verified publication with chain validation, chunk coverage
+  check, pointer regression protection, file locking
+- `ManifestStore.approve()` — approve a candidate as trusted baseline
+- `ManifestStore.read_manifest()` / `read_latest_manifest()` — verified reads with
+  pointer-to-manifest hash comparison
+- Strict JSON parsing (`_loads_strict`) rejects duplicate keys, truncated files, and unknown or non-canonical fields
+- Errors carry the status to report (`MANIFEST_INVALID`, `MANIFEST_ROLLBACK`)
+- Key resolution directly from `KeyStore` (no caller-supplied key material)
+- Chunk coverage validation with max_size enforcement before publication
+- Path normalization rejects absolute, Windows drive, and traversal paths
+- Custom exceptions: `ManifestInvalid`, `ManifestUnknownKey`, `ManifestInvalidKey`,
+  `ManifestForeignDataset`, `ManifestRollback`, `ManifestMissingPointer`,
+  `ManifestChainError`, `ManifestApprovalError`
 
 ### `backupguard/status.py`
 - Shared status model (SRS.md section 2.6): `VERIFIED`, `METADATA_OK`, `SAMPLE_PASSED`, `CORRUPTED`, `MISSING`, `STALE`, `UNPROTECTED`, `OUTDATED`, `UNREACHABLE`, etc.
@@ -51,11 +64,12 @@ Snapshot of what is implemented as of this commit.
 
 | Suite | Tests | Status |
 |-------|-------|--------|
-| `tests/test_cli.py` | 3 | Passing |
-| `tests/test_storage.py` | 47 | Passing |
-| `tests/test_hashing.py` | 70 | Passing |
-| `tests/test_manifest.py` | 14 | Passing |
-| **Total** | **134** | **All passing** |
+| `tests/test_cli.py` | 4 | Passing |
+| `tests/test_hashing.py` | 73 | Passing |
+| `tests/test_manifest.py` | 93 | Passing |
+| `tests/test_status.py` | 21 | Passing |
+| `tests/test_storage.py` | 62 | Passing |
+| **Total** | **253** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 
@@ -82,6 +96,32 @@ Snapshot of what is implemented as of this commit.
 | Large file (~1 MiB) — no memory blowup | ✅ |
 | Reproducibility — same file/config = identical fingerprints | ✅ |
 | Manifest compatibility — JSON-serialisable fields | ✅ |
+
+### Manifest test coverage (FR-03 acceptance checklist)
+
+| Check | Covered |
+|-------|---------|
+| Publish and read manifest v1 | ✅ |
+| Publish and read manifest v2 | ✅ |
+| Publish and read manifest v3 | ✅ |
+| Reject skipped or duplicate versions | ✅ |
+| Reject broken hash chains | ✅ |
+| Reject pointer-to-manifest hash mismatch | ✅ |
+| Reject unknown and mismatched keys | ✅ |
+| Reject malformed JSON and duplicate keys | ✅ |
+| Reject Windows absolute paths and path traversal | ✅ |
+| Reject duplicate normalized paths | ✅ |
+| Reject invalid chunk coverage | ✅ |
+| Preserve all FR-02 metadata | ✅ |
+| Approve a previously generated candidate | ✅ |
+| Prevent unapproved baseline publication | ✅ |
+| Prevent concurrent pointer regression | ✅ |
+| Recover safely after interrupted publication | ✅ (atomic writes) |
+| Detect rollback against separately trusted state | ✅ |
+| Strict schema validation (no type coercion) | ✅ |
+| Historical manifest chunk coverage validated | ✅ |
+| Pointer verified against referenced manifest | ✅ |
+| Key resolved from KeyStore (not caller-supplied) | ✅ |
 
 Run with: `python -m pytest tests/`
 
