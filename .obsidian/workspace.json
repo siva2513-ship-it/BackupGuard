@@ -193,6 +193,8 @@
   },
   "active": "23902ae47ed9806d",
   "lastOpenFiles": [
+    "tests/test_cli.py",
+    "pytest.ini",
     "requirements.txt",
     "PRD.md",
     "BUILD_STATUS.md",
@@ -220,8 +222,6 @@
     "backupguard/__pycache__/__init__.cpython-311.pyc",
     "backupguard/status.py",
     "backupguard/__main__.py",
-    "backupguard/cli.py",
-    "backupguard/__init__.py",
     "MVP.md"
   ]
 }

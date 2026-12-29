@@ -1,10 +1,11 @@
 """Content fingerprinting: SHA-256 per file and per FastCDC chunk (FR-02).
 
-Whole-file SHA-256 hashing is streamed in 1 MiB blocks and never loads the
-entire file into memory. FastCDC content-defined chunking reads the file once
-and hashes each chunk individually. No memory guarantee is made for the
-FastCDC library itself — its internal buffering behaviour depends on the
-installed version and platform.
+``fingerprint_file`` computes the whole-file and per-chunk SHA-256 hashes from
+the same bytes in a single pass, one chunk in memory at a time, so the two can
+never describe different contents. FastCDC reads the file separately to find
+the chunk boundaries. No memory guarantee is made for the FastCDC library
+itself — its internal buffering behaviour depends on the installed version and
+platform.
 
 The ``chunking_algorithm`` recorded in every :class:`Fingerprint` tells you
 whether FastCDC or fixed-size chunking actually produced the chunks. This
@@ -15,6 +16,7 @@ prevents silent algorithm substitution from invalidating research benchmarks
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -39,6 +41,13 @@ BLOCK_SIZE = 1024 * 1024  # 1 MiB
 FASTCDC = "FASTCDC"
 FIXED_SIZE = "FIXED_SIZE"
 NOT_APPLICABLE = "NOT_APPLICABLE"
+
+# Inclusive limits the fastcdc package asserts on its arguments.
+FASTCDC_LIMITS = {
+    "min_size": (64, 67_108_864),
+    "avg_size": (256, 268_435_456),
+    "max_size": (1024, 1_073_741_824),
+}
 
 
 class UnstableFileError(Exception):
@@ -157,11 +166,27 @@ def _boundaries_cover_file(
     return last_offset + last_length == size
 
 
+def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Return the metadata used to detect that a file changed."""
+    return (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev, st.st_ctime_ns)
+
+
+def _raise_if_changed(path: Path, before: os.stat_result) -> None:
+    """Raise :class:`UnstableFileError` if ``path`` changed since ``before``."""
+    if _stat_signature(path.stat()) != _stat_signature(before):
+        raise UnstableFileError(f"File changed during fingerprinting: {path}")
+
+
 def _validate_parameters(
-    min_size: int, avg_size: int, max_size: int
+    min_size: int, avg_size: int, max_size: int, use_fastcdc: bool
 ) -> None:
-    """Validate chunking parameters before any file processing."""
-    for name, value in (("min_size", min_size), ("avg_size", avg_size), ("max_size", max_size)):
+    """Validate chunking parameters before any file processing.
+
+    The FastCDC limits apply whenever FastCDC is requested, installed or not,
+    so a configuration is accepted or rejected identically on every machine.
+    """
+    sizes = (("min_size", min_size), ("avg_size", avg_size), ("max_size", max_size))
+    for name, value in sizes:
         if isinstance(value, bool) or not isinstance(value, int):
             raise InvalidChunkParameterError(
                 f"Chunk size {name} must be an integer, got {value!r}"
@@ -171,6 +196,13 @@ def _validate_parameters(
             f"Invalid chunk sizes: 0 < min_size({min_size}) <= "
             f"avg_size({avg_size}) <= max_size({max_size}) required"
         )
+    if use_fastcdc:
+        for name, value in sizes:
+            low, high = FASTCDC_LIMITS[name]
+            if not (low <= value <= high):
+                raise InvalidChunkParameterError(
+                    f"FastCDC requires {low} <= {name} <= {high}, got {value}"
+                )
 
 
 def chunk_file(
@@ -204,6 +236,24 @@ def chunk_file(
         Useful for ablation benchmarks that need explicit algorithm
         selection without simulating a library failure.
     """
+    chunks, algorithm, fallback_reason, _ = _chunk_and_hash(
+        path, min_size, avg_size, max_size, require_fastcdc, use_fastcdc
+    )
+    return chunks, algorithm, fallback_reason
+
+
+def _chunk_and_hash(
+    path: Path,
+    min_size: int,
+    avg_size: int,
+    max_size: int,
+    require_fastcdc: bool,
+    use_fastcdc: bool,
+) -> tuple[list[Chunk], str, str | None, str]:
+    """Implement :func:`chunk_file`, also returning the whole-file SHA-256.
+
+    The whole-file digest is fed the same bytes as the chunk digests.
+    """
     # Reject conflicting configuration before any file access.
     if require_fastcdc and not use_fastcdc:
         raise InvalidChunkParameterError(
@@ -212,13 +262,14 @@ def chunk_file(
         )
 
     # Validate parameters before any file access.
-    _validate_parameters(min_size, avg_size, max_size)
+    _validate_parameters(min_size, avg_size, max_size, use_fastcdc)
 
-    size = path.stat().st_size
+    before = path.stat()
+    size = before.st_size
 
     # Empty file: no chunking algorithm was executed.
     if size == 0:
-        return [], NOT_APPLICABLE, None
+        return [], NOT_APPLICABLE, None, hashlib.sha256().hexdigest()
 
     # ------------------------------------------------------------------
     # Stage 1: Generate raw (offset, length) boundaries.
@@ -238,13 +289,15 @@ def chunk_file(
             # substitution or become FastCDC failures.
             raise
         except Exception as exc:  # noqa: BLE001 - FastCDC is third-party API
+            # A file truncated to empty makes FastCDC fail; blame the file.
+            _raise_if_changed(path, before)
             if require_fastcdc:
                 raise FastCDCUnavailableError(
-                    f"FastCDC is required but failed: {exc}"
+                    f"FastCDC is required but failed: {exc!r}"
                 ) from exc
             raw_boundaries = list(_fixed_chunks(size, avg_size))
             algorithm = FIXED_SIZE
-            fallback_reason = f"fastcdc_error: {exc}"
+            fallback_reason = f"fastcdc_error: {exc!r}"
     elif use_fastcdc and fastcdc is None:
         if require_fastcdc:
             raise FastCDCUnavailableError(
@@ -273,13 +326,19 @@ def chunk_file(
             )
 
     if not _boundaries_cover_file(raw_boundaries, size):
+        # Boundaries that don't fit usually mean the file was resized after
+        # ``before`` was taken, not that the chunker misbehaved.
+        _raise_if_changed(path, before)
         raise ValueError(f"Invalid chunk coverage for {path}")
 
     # ------------------------------------------------------------------
     # Stage 3: Open the file ONCE and read all chunks through one handle.
     # File-reading errors propagate unchanged — they never trigger fallback.
+    # Boundaries are contiguous and cover the file, so feeding every chunk to
+    # ``file_digest`` yields the whole-file hash of exactly these bytes.
     # ------------------------------------------------------------------
     chunks: list[Chunk] = []
+    file_digest = hashlib.sha256()
     with open(path, "rb") as fh:
         for offset, length in raw_boundaries:
             fh.seek(offset)
@@ -289,6 +348,7 @@ def chunk_file(
                     f"Incomplete chunk read at offset {offset}: "
                     f"expected {length} bytes, got {len(data)}"
                 )
+            file_digest.update(data)
             chunks.append(
                 Chunk(
                     offset=offset,
@@ -297,7 +357,7 @@ def chunk_file(
                 )
             )
 
-    return chunks, algorithm, fallback_reason
+    return chunks, algorithm, fallback_reason, file_digest.hexdigest()
 
 
 def chunks_cover_file(chunks: list[Chunk], size: int) -> bool:
@@ -323,7 +383,8 @@ def fingerprint_file(
     modification. Raises :class:`UnstableFileError` if the file changed.
 
     These checks are best-effort, not a filesystem snapshot: a file could
-    theoretically change between two reads and restore its metadata.
+    change mid-read and restore its metadata. Even then, the whole-file and
+    chunk hashes agree, because both come from the same bytes.
 
     All parameters and the algorithm configuration are validated before
     any file access or hashing occurs, so a large file with invalid
@@ -337,12 +398,11 @@ def fingerprint_file(
         )
 
     # Validate parameters before any file access or hashing.
-    _validate_parameters(min_size, avg_size, max_size)
+    _validate_parameters(min_size, avg_size, max_size, use_fastcdc)
 
     before = path.stat()
 
-    file_sha = sha256_file(path)
-    chunks, algorithm, fallback_reason = chunk_file(
+    chunks, algorithm, fallback_reason, file_sha = _chunk_and_hash(
         path,
         min_size=min_size,
         avg_size=avg_size,
@@ -351,16 +411,7 @@ def fingerprint_file(
         use_fastcdc=use_fastcdc,
     )
 
-    after = path.stat()
-
-    if (
-        before.st_size != after.st_size
-        or before.st_mtime_ns != after.st_mtime_ns
-        or before.st_ino != after.st_ino
-        or before.st_dev != after.st_dev
-        or before.st_ctime_ns != after.st_ctime_ns
-    ):
-        raise UnstableFileError(f"File changed during fingerprinting: {path}")
+    _raise_if_changed(path, before)
 
     size = before.st_size
 

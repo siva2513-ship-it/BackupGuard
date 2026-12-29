@@ -13,9 +13,11 @@ Snapshot of what is implemented as of this commit.
 ### `backupguard/storage.py`
 - Abstract `Store` interface (put, head, list, get, get_range, info)
 - `LocalDirStore` with marker file (`.backupguard-store.json`), random store ID
-- Atomic writes: temp file → fsync → os.replace
+- Atomic writes: temp file → fsync → size check → os.rename
 - Version ID from `mtime_ns`; never overwrites existing objects
-- `UNREACHABLE` when marker is missing
+- `UNREACHABLE` when the marker is missing, invalid, or belongs to another store; every operation checks it
+- Errors are `StoreError` subclasses carrying the status to report (`UNREACHABLE`, `PERMISSION_DENIED`, `MISSING`)
+- Object paths that leave the store or name the marker file are rejected
 
 ### `backupguard/hashing.py` (FR-02 — complete)
 - `sha256_file()` — streamed in 1 MiB blocks, never loads whole file
@@ -28,7 +30,8 @@ Snapshot of what is implemented as of this commit.
 - Incomplete chunk reads raise `UnstableFileError`
 - Chunk boundaries validated against file size before reading
 - `chunks_cover_file()` enforced inside `fingerprint_file()`; rejects negative offsets, zero-length chunks, negative lengths, boundaries exceeding file size
-- Chunking parameters validated: `0 < min_size <= avg_size <= max_size`
+- Chunking parameters validated: `0 < min_size <= avg_size <= max_size`, plus the `fastcdc` package limits (min ≥ 64, avg ≥ 256, max ≥ 1024) when FastCDC is requested
+- Whole-file and chunk hashes come from the same bytes in a single read
 - Broad `except Exception` limited to the external FastCDC API call only
 
 ### `backupguard/status.py`
@@ -39,9 +42,10 @@ Snapshot of what is implemented as of this commit.
 
 | Suite | Tests | Status |
 |-------|-------|--------|
-| `tests/test_storage.py` | 7 | Passing |
-| `tests/test_hashing.py` | 53 | Passing |
-| **Total** | **60** | **All passing** |
+| `tests/test_cli.py` | 3 | Passing |
+| `tests/test_storage.py` | 47 | Passing |
+| `tests/test_hashing.py` | 70 | Passing |
+| **Total** | **120** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 

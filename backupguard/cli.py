@@ -51,6 +51,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    try:
+        return _dispatch(args)
+    except ModuleNotFoundError as exc:
+        # Only a missing subcommand module means "not built yet"; a missing
+        # dependency inside a real module must still surface.
+        if exc.name != f"{__package__}.{args.command}":
+            raise
+        print(f"backupguard: '{args.command}' is not implemented yet", file=sys.stderr)
+        return 2
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     command = args.command
     if command == "backup":
         from .backup import run_backup
@@ -73,8 +85,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         return run_dashboard(args)
 
-    parser.print_help()
-    return 2
+    raise AssertionError(f"unhandled command: {command}")
 
 
 if __name__ == "__main__":

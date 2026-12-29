@@ -6,11 +6,24 @@ The same suite will later run against S3Store with moto.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 
 import pytest
 
-from backupguard.storage import LocalDirStore, MARKER_FILE
+from backupguard.status import MISSING, PERMISSION_DENIED, UNREACHABLE
+from backupguard.storage import (
+    MARKER_FILE,
+    TEMP_PREFIX,
+    InvalidObjectPath,
+    LocalDirStore,
+    ObjectNotFound,
+    SourceReadError,
+    StoreError,
+    StorePermissionDenied,
+    StoreUnreachable,
+)
 
 
 @pytest.fixture
@@ -58,8 +71,9 @@ def test_put_never_overwrites(store: LocalDirStore, tmp_path: Path):
     store.put("data/v000001/file.txt", source)
 
     source.write_text("second", encoding="utf-8")
-    with pytest.raises(Exception):
+    with pytest.raises(StoreError, match="already exists"):
         store.put("data/v000001/file.txt", source)
+    assert store.get("data/v000001/file.txt") == b"first"
 
 
 def test_head_missing_returns_none(store: LocalDirStore):
@@ -105,3 +119,149 @@ def test_missing_marker_means_unreachable(tmp_path: Path):
     info = store.info()
     assert info.reachable is False
     assert info.store_id == ""
+
+
+@pytest.fixture
+def filled(store: LocalDirStore, tmp_path: Path) -> LocalDirStore:
+    """A store holding one object, ``data/file.txt``."""
+    store.initialize()
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"hello")
+    store.put("data/file.txt", source)
+    return store
+
+
+OPERATIONS = {
+    "head": lambda s, src: s.head("data/file.txt"),
+    "list": lambda s, src: s.list(),
+    "get": lambda s, src: s.get("data/file.txt"),
+    "get_range": lambda s, src: s.get_range("data/file.txt", 0, 1),
+    "put": lambda s, src: s.put("data/new.txt", src),
+}
+
+
+@pytest.mark.parametrize("name", OPERATIONS)
+def test_unplugged_store_is_unreachable(filled: LocalDirStore, tmp_path: Path, name: str):
+    """SYS-02: never report an unreachable store as missing files."""
+    shutil.move(filled.root, tmp_path / "unplugged")
+
+    with pytest.raises(StoreUnreachable) as info:
+        OPERATIONS[name](filled, tmp_path / "source.txt")
+    assert info.value.status == UNREACHABLE
+    assert not filled.root.exists()  # put must not recreate it
+
+
+@pytest.mark.parametrize("name", OPERATIONS)
+def test_different_store_at_same_path_is_unreachable(
+    filled: LocalDirStore, tmp_path: Path, name: str
+):
+    shutil.move(filled.root, tmp_path / "unplugged")
+    LocalDirStore(filled.root).initialize()
+
+    assert filled.info().reachable is False
+    with pytest.raises(StoreUnreachable):
+        OPERATIONS[name](filled, tmp_path / "source.txt")
+
+
+@pytest.mark.parametrize("content", [b"[]", b"{}", b"{bad", b"\xff\xfe", b'{"store_id": 1}'])
+def test_invalid_marker_is_unreachable_and_kept(tmp_path: Path, content: bytes):
+    (tmp_path / MARKER_FILE).write_bytes(content)
+    store = LocalDirStore(tmp_path)
+
+    assert store.info().reachable is False
+    with pytest.raises(StoreUnreachable):
+        store.initialize()
+    assert (tmp_path / MARKER_FILE).read_bytes() == content
+
+
+def test_initialize_keeps_existing_identity(filled: LocalDirStore):
+    assert LocalDirStore(filled.root).initialize().store_id == filled.store_id
+
+
+@pytest.mark.parametrize("path", ["", ".", "../x", "data/../../x", "/x", MARKER_FILE])
+def test_invalid_paths_rejected(filled: LocalDirStore, tmp_path: Path, path: str):
+    for operation in (
+        lambda: filled.put(path, tmp_path / "source.txt"),
+        lambda: filled.head(path),
+        lambda: filled.get(path),
+        lambda: filled.get_range(path, 0, 1),
+    ):
+        with pytest.raises(InvalidObjectPath):
+            operation()
+    assert not (tmp_path / "x").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
+@pytest.mark.parametrize("path", ["C:/x", "C:x", "..\\x", "data/file.txt:stream"])
+def test_invalid_windows_paths_rejected(filled: LocalDirStore, path: str):
+    with pytest.raises(InvalidObjectPath):
+        filled.get(path)
+
+
+def test_missing_object_is_reported_as_missing(filled: LocalDirStore):
+    with pytest.raises(ObjectNotFound) as info:
+        filled.get("data/none.txt")
+    assert info.value.status == MISSING
+
+
+def test_permission_error_is_reported_as_denied(filled: LocalDirStore, monkeypatch):
+    def denied(self):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    with pytest.raises(StorePermissionDenied) as info:
+        filled.get("data/file.txt")
+    assert info.value.status == PERMISSION_DENIED
+
+
+def test_unreadable_folder_is_not_silently_skipped(filled: LocalDirStore, monkeypatch):
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if Path(path).name == "data":
+            raise PermissionError("denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(StorePermissionDenied):
+        filled.list()
+
+
+def test_missing_source_leaves_nothing_behind(filled: LocalDirStore, tmp_path: Path):
+    with pytest.raises(SourceReadError):
+        filled.put("new/file.txt", tmp_path / "absent.txt")
+    assert not (filled.root / "new").exists()
+
+
+def test_failed_write_removes_temp_file(filled: LocalDirStore, tmp_path: Path, monkeypatch):
+    def broken(fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", broken)
+    with pytest.raises(StoreError, match="disk full"):
+        filled.put("data/new.txt", tmp_path / "source.txt")
+    assert os.listdir(filled.root / "data") == ["file.txt"]
+
+
+def test_list_skips_only_store_internals(filled: LocalDirStore):
+    data = filled.root / "data"
+    (data / f"{TEMP_PREFIX}abc").write_text("unfinished")
+    (data / MARKER_FILE).write_text("a user file that shares the marker name")
+    assert [o.path for o in filled.list()] == [f"data/{MARKER_FILE}", "data/file.txt"]
+
+
+@pytest.mark.parametrize(
+    "prefix, found", [("data/file.txt", 1), ("da", 1), ("data/", 1), ("file", 0), ("no/", 0)]
+)
+def test_list_prefix_matches_like_s3(filled: LocalDirStore, prefix: str, found: int):
+    assert len(filled.list(prefix)) == found
+
+
+def test_head_on_folder_returns_none(filled: LocalDirStore):
+    assert filled.head("data") is None
+
+
+@pytest.mark.parametrize("offset, length", [(-1, 1), (0, -1)])
+def test_negative_range_rejected(filled: LocalDirStore, offset: int, length: int):
+    with pytest.raises(ValueError):
+        filled.get_range("data/file.txt", offset, length)

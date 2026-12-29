@@ -11,10 +11,10 @@ Per MVP build notes:
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
@@ -319,8 +319,8 @@ def test_malformed_chunk_boundary_rejected(tmp_path: Path, monkeypatch: Any):
     with pytest.raises(ValueError, match="Invalid chunk coverage"):
         fingerprint_file(p)
 
-    assert open_call_count[0] == 1, (
-        "Expected exactly 1 open (sha256_file only), got "
+    assert open_call_count[0] == 0, (
+        "Expected no opens before boundary validation, got "
         f"{open_call_count[0]}"
     )
 
@@ -396,8 +396,8 @@ def test_chunk_boundary_exceeds_file_size_rejected(tmp_path: Path, monkeypatch: 
     with pytest.raises(ValueError, match="Invalid chunk coverage"):
         fingerprint_file(p)
 
-    assert open_call_count[0] == 1, (
-        "Expected exactly 1 open (sha256_file only), got "
+    assert open_call_count[0] == 0, (
+        "Expected no opens before boundary validation, got "
         f"{open_call_count[0]}"
     )
 
@@ -632,12 +632,11 @@ def test_max_size_enforced_on_boundaries(tmp_path: Path, monkeypatch: Any):
 
     # Mock FastCDC to return a chunk larger than max_size (use small max_size)
     def fake_oversized(path, min_size, avg_size, max_size):
-        return [(0, 999)]  # exceeds max_size=5
+        return [(0, 9999)]  # exceeds max_size=1024
 
     monkeypatch.setattr(hashing_module, "fastcdc", fake_oversized)
 
-    # Track open() calls — sha256_file opens once for whole-file hash;
-    # chunk reading must not open again before max_size validation.
+    # Track open() calls — nothing may be read before max_size validation.
     open_call_count = [0]
     original_open = open
 
@@ -651,35 +650,34 @@ def test_max_size_enforced_on_boundaries(tmp_path: Path, monkeypatch: Any):
     with pytest.raises(
         InvalidChunkParameterError, match="exceeds maximum allowed size"
     ):
-        fingerprint_file(p, min_size=1, avg_size=5, max_size=5)
+        fingerprint_file(p, min_size=64, avg_size=256, max_size=1024)
 
-    assert open_call_count[0] == 1, (
-        "sha256_file opens once; chunk reading must not open again, "
+    assert open_call_count[0] == 0, (
+        "file must not be opened before max_size validation, "
         f"got {open_call_count[0]} opens"
     )
 
 
 def test_validation_before_hashing(tmp_path: Path, monkeypatch: Any):
-    """Invalid parameters are rejected before any file hashing occurs."""
-    import backupguard.hashing as hashing_module
-
+    """Invalid parameters are rejected before the file is opened."""
     p = tmp_path / "nohash.bin"
     p.write_bytes(b"hello world")
 
-    sha256_call_count = [0]
-    original_sha256 = hashing_module.sha256_file
+    open_call_count = [0]
+    original_open = open
 
-    def counting_sha256(path):
-        sha256_call_count[0] += 1
-        return original_sha256(path)
+    def counting_open(file, mode="rb", *args, **kwargs):
+        if isinstance(file, (str, Path)) and str(file).endswith("nohash.bin"):
+            open_call_count[0] += 1
+        return original_open(file, mode, *args, **kwargs)
 
-    monkeypatch.setattr(hashing_module, "sha256_file", counting_sha256)
+    monkeypatch.setattr("builtins.open", counting_open)
 
     with pytest.raises(InvalidChunkParameterError):
         fingerprint_file(p, min_size=0, avg_size=1024, max_size=2048)
 
-    assert sha256_call_count[0] == 0, (
-        f"Expected 0 sha256_file calls (validation before hashing), got {sha256_call_count[0]}"
+    assert open_call_count[0] == 0, (
+        f"Expected 0 opens (validation before hashing), got {open_call_count[0]}"
     )
 
 
@@ -913,3 +911,153 @@ def test_fingerprint_requires_fastcdc_with_use_fastcdc_false_raises(
 
     with pytest.raises(InvalidChunkParameterError, match="Conflicting chunking configuration"):
         fingerprint_file(p, require_fastcdc=True, use_fastcdc=False)
+
+
+# ------------------------------------------------------------------
+# Regression tests: consistent hashes, FastCDC limits, resized files
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rewrite_before_open", [1, 2])
+def test_file_and_chunk_hashes_describe_same_bytes(
+    tmp_path: Path, monkeypatch: Any, rewrite_before_open: int
+):
+    """A same-size rewrite with restored mtime cannot split the two hashes.
+
+    The rewrite happens just before the Nth open, so N=2 lands between two
+    passes if fingerprinting ever goes back to reading the file twice.
+    """
+    p = tmp_path / "rewrite.bin"
+    p.write_bytes(b"A" * 5000)
+    st = p.stat()
+
+    open_call_count = [0]
+    original_open = open
+
+    def rewriting_open(file, mode="r", *args, **kwargs):
+        if str(file) == str(p):
+            open_call_count[0] += 1
+            if open_call_count[0] == rewrite_before_open:
+                with original_open(p, "wb") as fh:
+                    fh.write(b"B" * 5000)
+                os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", rewriting_open)
+
+    try:
+        fp = fingerprint_file(p, avg_size=5000, use_fastcdc=False)
+    except UnstableFileError:
+        return  # POSIX ctime exposes the rewrite, which is also correct
+
+    assert len(fp.chunks) == 1
+    assert fp.sha256 == fp.chunks[0].sha256
+
+
+def test_file_hash_matches_sha256_file_across_many_chunks(tmp_path: Path):
+    p = tmp_path / "many.bin"
+    p.write_bytes(bytes(range(256)) * 1000)
+
+    fp = fingerprint_file(p)
+    assert len(fp.chunks) > 1
+    assert fp.sha256 == sha256_file(p)
+
+
+@pytest.mark.parametrize(
+    "sizes, name",
+    [
+        ((63, 256, 1024), "min_size"),
+        ((64, 255, 1024), "avg_size"),
+        ((64, 256, 1023), "max_size"),
+        ((67_108_865, 67_108_865, 67_108_865), "min_size"),
+        ((64, 268_435_457, 268_435_457), "avg_size"),
+        ((64, 256, 1_073_741_825), "max_size"),
+    ],
+)
+def test_sizes_outside_fastcdc_limits_rejected(
+    tmp_path: Path, sizes: tuple[int, int, int], name: str
+):
+    """Out-of-range sizes are an error, not a silent switch to fixed-size."""
+    p = tmp_path / "limits.bin"
+    p.write_bytes(b"hello world")
+
+    for func in (chunk_file, fingerprint_file):
+        with pytest.raises(InvalidChunkParameterError, match=f"<= {name} <="):
+            func(p, *sizes)
+
+
+def test_smallest_fastcdc_sizes_accepted(tmp_path: Path):
+    pytest.importorskip("fastcdc")
+    p = tmp_path / "smallest.bin"
+    p.write_bytes(bytes(range(256)) * 20)
+
+    _, algo, reason = chunk_file(p, 64, 256, 1024, require_fastcdc=True)
+    assert algo == FASTCDC
+    assert reason is None
+
+
+def test_fastcdc_limits_do_not_apply_to_fixed_size(tmp_path: Path):
+    p = tmp_path / "small_fixed.bin"
+    p.write_bytes(b"hello world")
+
+    chunks, algo, _ = chunk_file(p, 1, 4, 4, use_fastcdc=False)
+    assert algo == FIXED_SIZE
+    assert [c.length for c in chunks] == [4, 4, 3]
+
+
+def test_fallback_reason_names_exception_without_message(
+    tmp_path: Path, monkeypatch: Any
+):
+    """A bare AssertionError still leaves a usable fallback reason."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "bare.bin"
+    p.write_bytes(b"hello world")
+
+    def boom(*args, **kwargs):
+        raise AssertionError
+
+    monkeypatch.setattr(hashing_module, "fastcdc", boom)
+
+    _, _, reason = chunk_file(p)
+    assert reason == "fastcdc_error: AssertionError()"
+
+
+@pytest.mark.parametrize("func", [chunk_file, fingerprint_file])
+@pytest.mark.parametrize("new_size", [5, 20])
+def test_file_resized_before_fastcdc_reads_it(
+    tmp_path: Path, monkeypatch: Any, func: Any, new_size: int
+):
+    """Boundaries for a resized file raise UnstableFileError, not ValueError."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "resized.bin"
+    p.write_bytes(b"hello world")  # 11 bytes
+
+    def resizing_fastcdc(path, min_size, avg_size, max_size):
+        p.write_bytes(b"x" * new_size)
+        return [(0, new_size)]
+
+    monkeypatch.setattr(hashing_module, "fastcdc", resizing_fastcdc)
+
+    with pytest.raises(UnstableFileError):
+        func(p)
+
+
+def test_file_truncated_to_empty_is_not_a_fastcdc_failure(
+    tmp_path: Path, monkeypatch: Any
+):
+    """FastCDC cannot map an empty file; the cause is the file changing."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "truncated.bin"
+    p.write_bytes(b"hello world")
+
+    def truncating_fastcdc(path, min_size, avg_size, max_size):
+        p.write_bytes(b"")
+        raise ValueError("cannot mmap an empty file")
+
+    monkeypatch.setattr(hashing_module, "fastcdc", truncating_fastcdc)
+
+    with pytest.raises(UnstableFileError):
+        chunk_file(p, require_fastcdc=True)

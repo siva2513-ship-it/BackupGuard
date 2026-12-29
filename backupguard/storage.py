@@ -2,7 +2,8 @@
 
 Defines the abstract store interface and the local-directory implementation.
 Every backend converts low-level errors (OSError, botocore exceptions) into
-the shared status model so callers never see raw infrastructure failures.
+:class:`StoreError` subclasses. Each carries the ``status`` a caller should
+report, so an unreachable store is never mistaken for missing files (SYS-02).
 """
 
 from __future__ import annotations
@@ -10,23 +11,20 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import stat
 import tempfile
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
-from .status import (
-    CORRUPTED,
-    MISSING,
-    UNPROTECTED,
-    UNREACHABLE,
-    Finding,
-)
+from .status import MISSING, NOT_VERIFIED, PERMISSION_DENIED, UNREACHABLE
 
 
 MARKER_FILE = ".backupguard-store.json"
+TEMP_PREFIX = ".backupguard-tmp-"  # unfinished writes; never listed as objects
 
 
 @dataclass(frozen=True)
@@ -52,9 +50,33 @@ class StoreInfo:
 class StoreError(Exception):
     """Base class for store-level errors."""
 
+    status = NOT_VERIFIED
+
 
 class StoreUnreachable(StoreError):
     """The store cannot be reached (marker missing, drive unplugged, bucket gone)."""
+
+    status = UNREACHABLE
+
+
+class StorePermissionDenied(StoreError):
+    """The store refused access to an object."""
+
+    status = PERMISSION_DENIED
+
+
+class ObjectNotFound(StoreError):
+    """The store is reachable but does not hold the object."""
+
+    status = MISSING
+
+
+class InvalidObjectPath(StoreError, ValueError):
+    """The path is empty, reserved, or points outside the store."""
+
+
+class SourceReadError(StoreError):
+    """The local file being uploaded could not be read."""
 
 
 class Store(ABC):
@@ -82,7 +104,11 @@ class Store(ABC):
 
     @abstractmethod
     def list(self, prefix: str = "") -> list[StoreObject]:
-        """List objects under ``prefix`` (IsLatest equivalents only)."""
+        """List objects whose path starts with ``prefix`` (IsLatest only).
+
+        ``prefix`` is a plain string prefix, as in S3: ``"a/b"`` matches both
+        ``a/b/c`` and ``a/bc``. End it with ``/`` to mean a folder.
+        """
 
     @abstractmethod
     def get_range(self, relative_path: str, offset: int, length: int) -> bytes:
@@ -112,13 +138,13 @@ class LocalDirStore(Store):
     # ------------------------------------------------------------------ setup
 
     def _load_store_id(self) -> Optional[str]:
-        if not self.marker_path.exists():
-            return None
+        """Return the ID in the marker file, or ``None`` if it is not valid."""
         try:
             data = json.loads(self.marker_path.read_text(encoding="utf-8"))
-            return data.get("store_id")
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):  # ValueError: bad JSON or bad UTF-8
             return None
+        store_id = data.get("store_id") if isinstance(data, dict) else None
+        return store_id if isinstance(store_id, str) and store_id else None
 
     @property
     def store_id(self) -> Optional[str]:
@@ -127,30 +153,95 @@ class LocalDirStore(Store):
         return self._store_id
 
     def initialize(self) -> StoreInfo:
-        """Create the store root and write the marker file if missing."""
-        self.root.mkdir(parents=True, exist_ok=True)
-        if self.marker_path.exists():
-            store_id = self.store_id or ""
-        else:
-            store_id = secrets.token_hex(16)
-            marker = {"store_id": store_id, "kind": "local", "root": str(self.root)}
-            self._atomic_write_json(self.marker_path, marker)
-            self._store_id = store_id
+        """Create the store root and write the marker file if missing.
+
+        An unreadable marker is an error: replacing it would give an existing
+        store a new identity.
+        """
+        with self._translate_errors(str(self.root)):
+            self.root.mkdir(parents=True, exist_ok=True)
+            if not self.marker_path.exists():
+                store_id = secrets.token_hex(16)
+                marker = {"store_id": store_id, "kind": "local", "root": str(self.root)}
+                self._atomic_write_json(self.marker_path, marker)
+                self._store_id = store_id
+        self._require_reachable()
         return self.info()
 
     # ------------------------------------------------------------------ Store API
 
+    def _is_reachable(self) -> bool:
+        """True if the marker is valid and is still the store first seen here."""
+        current = self._load_store_id()
+        return current is not None and current == self.store_id
+
     def info(self) -> StoreInfo:
-        reachable = self.marker_path.exists()
         return StoreInfo(
             store_id=self.store_id or "",
             kind="local",
             root=str(self.root),
-            reachable=reachable,
+            reachable=self._is_reachable(),
         )
 
+    def _require_reachable(self) -> None:
+        if not self._is_reachable():
+            raise StoreUnreachable(
+                f"store marker missing, invalid or from another store: {self.marker_path}"
+            )
+
+    @contextmanager
+    def _translate_errors(self, what: str) -> Iterator[None]:
+        """Convert ``OSError`` into the matching :class:`StoreError`."""
+        try:
+            yield
+        except PermissionError as exc:
+            raise StorePermissionDenied(f"permission denied: {what}: {exc}") from exc
+        except FileNotFoundError as exc:
+            raise ObjectNotFound(f"not found: {what}") from exc
+        except OSError as exc:
+            raise StoreError(f"store I/O error: {what}: {exc}") from exc
+
+    @contextmanager
+    def _access(self, what: str) -> Iterator[None]:
+        """Guard one store operation.
+
+        The marker is checked first, and again after a failure, so a drive
+        unplugged part-way is reported as unreachable, not as a missing file.
+        """
+        self._require_reachable()
+        try:
+            with self._translate_errors(what):
+                yield
+        except (InvalidObjectPath, SourceReadError):
+            raise
+        except StoreError:
+            self._require_reachable()
+            raise
+
     def _object_path(self, relative_path: str) -> Path:
-        return self.root / relative_path
+        """Resolve ``relative_path``, rejecting anything outside the store."""
+        path = Path(relative_path)
+        if (
+            not path.parts
+            or path.anchor
+            or ".." in path.parts
+            or "\0" in relative_path
+            or (os.name == "nt" and ":" in relative_path)  # alternate data streams
+        ):
+            raise InvalidObjectPath(f"invalid object path: {relative_path!r}")
+        target = self.root / path
+        if os.path.normcase(target) == os.path.normcase(self.marker_path):
+            raise InvalidObjectPath(f"reserved object path: {relative_path!r}")
+        return target
+
+    @staticmethod
+    def _to_object(relative_path: str, st: os.stat_result) -> StoreObject:
+        return StoreObject(
+            path=relative_path,
+            size=st.st_size,
+            version_id=str(st.st_mtime_ns),
+            last_modified=datetime.fromtimestamp(st.st_mtime_ns / 1e9, tz=timezone.utc),
+        )
 
     def put(self, relative_path: str, local_file: Path) -> StoreObject:
         """Write ``local_file`` to ``relative_path`` atomically.
@@ -159,89 +250,110 @@ class LocalDirStore(Store):
         caller must choose a new versioned path first.
         """
         target = self._object_path(relative_path)
-        if target.exists():
-            raise StoreError(f"object already exists: {relative_path}")
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-
-        # Stage in the same directory so os.replace is atomic on one volume.
-        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
-        try:
-            with os.fdopen(fd, "wb") as tmp:
-                with open(local_file, "rb") as src:
-                    while True:
-                        chunk = src.read(1024 * 1024)  # 1 MiB blocks
-                        if not chunk:
-                            break
-                        tmp.write(chunk)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(tmp_name, target)
-        except BaseException:
+        with self._access(relative_path):
+            if target.exists():
+                raise StoreError(f"object already exists: {relative_path}")
             try:
-                os.unlink(tmp_name)
-            except FileNotFoundError:
-                pass
-            raise
+                src = open(local_file, "rb")
+            except OSError as exc:
+                raise SourceReadError(f"cannot read source {local_file}: {exc}") from exc
 
-        stat = target.stat()
-        return StoreObject(
-            path=relative_path,
-            size=stat.st_size,
-            version_id=str(stat.st_mtime_ns),
-            last_modified=datetime.fromtimestamp(stat.st_mtime_ns / 1e9, tz=timezone.utc),
-        )
+            with src:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # Stage in the same directory so the rename is atomic on one volume.
+                fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=TEMP_PREFIX)
+                try:
+                    written = 0
+                    with os.fdopen(fd, "wb") as tmp:
+                        while True:
+                            try:
+                                block = src.read(1024 * 1024)  # 1 MiB blocks
+                            except OSError as exc:
+                                raise SourceReadError(
+                                    f"cannot read source {local_file}: {exc}"
+                                ) from exc
+                            if not block:
+                                break
+                            tmp.write(block)
+                            written += len(block)
+                        tmp.flush()
+                        os.fsync(tmp.fileno())
+                    stored = os.stat(tmp_name).st_size
+                    if stored != written:
+                        raise StoreError(
+                            f"incomplete write: {relative_path}: "
+                            f"expected {written} bytes, stored {stored}"
+                        )
+                    try:
+                        # Unlike os.replace, refuses an existing target on
+                        # Windows, even one created since the check above.
+                        os.rename(tmp_name, target)
+                    except FileExistsError as exc:
+                        raise StoreError(f"object already exists: {relative_path}") from exc
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass  # keep the original error
+                    raise
+            return self._to_object(relative_path, target.stat())
 
     def head(self, relative_path: str) -> Optional[StoreObject]:
         target = self._object_path(relative_path)
-        if not target.exists():
+        try:
+            with self._access(relative_path):
+                st = target.stat()
+        except ObjectNotFound:
             return None
-        stat = target.stat()
-        return StoreObject(
-            path=relative_path,
-            size=stat.st_size,
-            version_id=str(stat.st_mtime_ns),
-            last_modified=datetime.fromtimestamp(stat.st_mtime_ns / 1e9, tz=timezone.utc),
-        )
+        return self._to_object(relative_path, st) if stat.S_ISREG(st.st_mode) else None
 
     def list(self, prefix: str = "") -> list[StoreObject]:
-        """List every file under ``prefix`` (flat recursive scan)."""
-        base = self.root / prefix if prefix else self.root
+        """List every file whose path starts with ``prefix``, sorted by path."""
+        folder = prefix.rpartition("/")[0]
+        base = self._object_path(folder) if folder else self.root
         objects: list[StoreObject] = []
-        if not base.exists():
-            return objects
-        for path in sorted(base.rglob("*")):
-            if path.is_file() and path.name != MARKER_FILE:
-                rel = path.relative_to(self.root).as_posix()
-                stat = path.stat()
-                objects.append(
-                    StoreObject(
-                        path=rel,
-                        size=stat.st_size,
-                        version_id=str(stat.st_mtime_ns),
-                        last_modified=datetime.fromtimestamp(
-                            stat.st_mtime_ns / 1e9, tz=timezone.utc
-                        ),
-                    )
-                )
-        return objects
+
+        def fail(exc: OSError) -> None:
+            raise exc  # os.walk hides unreadable folders by default
+
+        with self._access(prefix or str(self.root)):
+            if base.is_dir():
+                for dirpath, _, names in os.walk(base, onerror=fail):
+                    for name in names:
+                        path = Path(dirpath, name)
+                        rel = path.relative_to(self.root).as_posix()
+                        if (
+                            path == self.marker_path
+                            or name.startswith(TEMP_PREFIX)
+                            or not rel.startswith(prefix)
+                        ):
+                            continue
+                        st = path.stat()
+                        if stat.S_ISREG(st.st_mode):
+                            objects.append(self._to_object(rel, st))
+            self._require_reachable()  # not a partial list if unplugged mid-scan
+        return sorted(objects, key=lambda obj: obj.path)
 
     def get_range(self, relative_path: str, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError(f"invalid range: offset={offset}, length={length}")
         target = self._object_path(relative_path)
-        with open(target, "rb") as fh:
-            fh.seek(offset)
-            return fh.read(length)
+        with self._access(relative_path):
+            with open(target, "rb") as fh:
+                fh.seek(offset)
+                return fh.read(length)
 
     def get(self, relative_path: str) -> bytes:
         target = self._object_path(relative_path)
-        return target.read_bytes()
+        with self._access(relative_path):
+            return target.read_bytes()
 
     # ------------------------------------------------------------------ internals
 
     @staticmethod
     def _atomic_write_json(path: Path, data: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=TEMP_PREFIX)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as tmp:
                 json.dump(data, tmp, indent=2)
