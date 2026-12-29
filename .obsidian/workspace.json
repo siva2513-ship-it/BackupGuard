@@ -193,6 +193,12 @@
   },
   "active": "23902ae47ed9806d",
   "lastOpenFiles": [
+    "backupguard/__pycache__/manifest.cpython-311.pyc",
+    "tests/__pycache__/test_manifest.cpython-311-pytest-9.2.0.pyc",
+    "backupguard/__pycache__/cli.cpython-311.pyc",
+    "tests/__pycache__/test_cli.cpython-311-pytest-9.2.0.pyc",
+    "tests/test_manifest.py",
+    "backupguard/manifest.py",
     "tests/test_cli.py",
     "pytest.ini",
     "requirements.txt",
@@ -205,8 +211,6 @@
     "00_Map of Contents.md",
     "backupguard/__pycache__/hashing.cpython-311.pyc",
     "tests/__pycache__/test_hashing.cpython-311-pytest-9.2.0.pyc",
-    "tests/test_hashing.py",
-    "backupguard/hashing.py",
     "FR-17.md",
     "AC-15.md",
     "FR-12.md",
@@ -218,10 +222,6 @@
     "FR-01.md",
     "ARCHITECTURE.md",
     "actual_Problem_Statement.md",
-    "backupguard/__pycache__/status.cpython-311.pyc",
-    "backupguard/__pycache__/__init__.cpython-311.pyc",
-    "backupguard/status.py",
-    "backupguard/__main__.py",
     "MVP.md"
   ]
 }

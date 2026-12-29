@@ -9,6 +9,7 @@ Snapshot of what is implemented as of this commit.
 | Hour 1: Repo, layout, config, CLI skeleton | Done | `backupguard/__init__.py`, `__main__.py`, `cli.py` |
 | Hours 2–3: Storage interface (`LocalDirStore`) | Done | `backupguard/storage.py` |
 | Hour 4: SHA-256 + FastCDC chunking | Done | `backupguard/hashing.py` |
+| Hours 5–6: Manifest, HMAC signing, pointer | Done | `backupguard/manifest.py` |
 
 ### `backupguard/storage.py`
 - Abstract `Store` interface (put, head, list, get, get_range, info)
@@ -34,6 +35,14 @@ Snapshot of what is implemented as of this commit.
 - Whole-file and chunk hashes come from the same bytes in a single read
 - Broad `except Exception` limited to the external FastCDC API call only
 
+### `backupguard/manifest.py` (FR-03 — complete)
+- `build_manifest()` — versioned manifest from fingerprints, signed with HMAC-SHA256
+- `verify_manifest()` — signature verification, dataset id check, rollback protection
+- `write_manifest()` — atomic write to `v{NNNNNN}.json`, never overwrites existing
+- `write_pointer()` / `read_pointer()` — `latest.json` atomic pointer to newest manifest
+- `manifest_hash()` — SHA-256 of canonical manifest JSON for chain integrity
+- Custom exceptions: `ManifestInvalid`, `ManifestUnknownKey`, `ManifestForeignDataset`, `ManifestRollback`, `ManifestMissingPointer`
+
 ### `backupguard/status.py`
 - Shared status model (SRS.md section 2.6): `VERIFIED`, `METADATA_OK`, `SAMPLE_PASSED`, `CORRUPTED`, `MISSING`, `STALE`, `UNPROTECTED`, `OUTDATED`, `UNREACHABLE`, etc.
 - `Finding` dataclass with status helpers (`is_healthy`, `is_damaged`, `is_could_not_check`, etc.)
@@ -45,7 +54,8 @@ Snapshot of what is implemented as of this commit.
 | `tests/test_cli.py` | 3 | Passing |
 | `tests/test_storage.py` | 47 | Passing |
 | `tests/test_hashing.py` | 70 | Passing |
-| **Total** | **120** | **All passing** |
+| `tests/test_manifest.py` | 14 | Passing |
+| **Total** | **134** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 
@@ -77,7 +87,6 @@ Run with: `python -m pytest tests/`
 
 ## Not yet implemented
 
-- Manifest, HMAC signing, version chain, pointer (MVP hours 5–6)
 - Backup command with staged copies and commit check (hours 7–8)
 - `S3Store` (hour 9)
 - L1 classifier (hour 10)
@@ -94,4 +103,4 @@ Run with: `python -m pytest tests/`
 
 ## Next step
 
-Hours 5–6: `backupguard/manifest.py` — versioned, HMAC-SHA256-signed manifest chained to previous, plus `latest.json` pointer, with atomic writes.
+Hours 7–8: `backupguard/backup.py` — backup command with staged copies, versioned keys, commit check, and `--force-file`. Sign manifest, upload it, update pointer.
