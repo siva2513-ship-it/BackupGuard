@@ -40,8 +40,8 @@ Snapshot of what is implemented as of this commit.
 | Suite | Tests | Status |
 |-------|-------|--------|
 | `tests/test_storage.py` | 7 | Passing |
-| `tests/test_hashing.py` | 46 | Passing |
-| **Total** | **53** | **All passing** |
+| `tests/test_hashing.py` | 53 | Passing |
+| **Total** | **60** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 
@@ -56,11 +56,15 @@ Snapshot of what is implemented as of this commit.
 | Explicit fixed-size selection (`use_fastcdc=False`) | ✅ |
 | Concurrent modification — `UnstableFileError` raised | ✅ |
 | Incomplete chunk read — `UnstableFileError` raised | ✅ |
-| Invalid parameters (incl. non-integers) — `InvalidChunkParameterError` | ✅ |
+| Invalid parameters (incl. non-integers, booleans) — `InvalidChunkParameterError` | ✅ |
+| Conflicting config (`require_fastcdc=True` + `use_fastcdc=False`) — rejected | ✅ |
 | Malformed boundaries — rejected before any chunk data read | ✅ |
+| Max size enforced on every boundary before reading | ✅ |
 | Chunk coverage — no gaps, overlaps, missing bytes | ✅ |
 | File opened once for chunk reading (no per-chunk open) | ✅ |
 | File reading errors not converted to FastCDC failures | ✅ |
+| OSError/MemoryError/UnstableFileError propagate unchanged | ✅ |
+| Validation before hashing — invalid params reject immediately | ✅ |
 | Large file (~1 MiB) — no memory blowup | ✅ |
 | Reproducibility — same file/config = identical fingerprints | ✅ |
 | Manifest compatibility — JSON-serialisable fields | ✅ |

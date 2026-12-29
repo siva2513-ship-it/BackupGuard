@@ -293,17 +293,17 @@ def test_fingerprint_records_chunking_version(tmp_path: Path, monkeypatch: Any):
 
 
 def test_malformed_chunk_boundary_rejected(tmp_path: Path, monkeypatch: Any):
-    """Boundary validation: offset + length > size must raise ValueError before reading."""
+    """Boundary validation: gap in chunks raises ValueError before reading."""
     p = tmp_path / "boundary.bin"
     p.write_bytes(b"hello world")  # 11 bytes
 
     import backupguard.hashing as hashing_module
 
-    # Mock FastCDC to return a boundary that exceeds file size
-    def fake_oversized(path, min_size, avg_size, max_size):
-        return [(0, 999999)]
+    # Mock FastCDC to return chunks with a gap (offset 5 is skipped)
+    def fake_gap(path, min_size, avg_size, max_size):
+        return [(0, 5), (10, 5)]  # gap between offset 5 and 10
 
-    monkeypatch.setattr(hashing_module, "fastcdc", fake_oversized)
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_gap)
 
     # Track open() calls — file must NOT be opened before boundary validation
     open_call_count = [0]
@@ -376,9 +376,10 @@ def test_chunk_boundary_exceeds_file_size_rejected(tmp_path: Path, monkeypatch: 
 
     import backupguard.hashing as hashing_module
 
-    # Mock FastCDC to return a valid-looking but oversized boundary
+    # Mock FastCDC to return chunks where the second exceeds file size
+    # but both are within max_size
     def fake_oversized(path, min_size, avg_size, max_size):
-        return [(0, 5), (5, 999999)]  # second chunk exceeds file
+        return [(0, 5), (5, 100)]  # second chunk exceeds 11-byte file
 
     monkeypatch.setattr(hashing_module, "fastcdc", fake_oversized)
 
@@ -593,6 +594,145 @@ def test_sha256_file_not_found(tmp_path: Path):
 
 
 # ------------------------------------------------------------------
+# Additional tests for fourth code review fixes
+# ------------------------------------------------------------------
+
+
+def test_conflicting_algorithm_config_rejected(tmp_path: Path):
+    """require_fastcdc=True with use_fastcdc=False raises InvalidChunkParameterError."""
+    p = tmp_path / "conflict.bin"
+    p.write_bytes(b"hello world")
+
+    with pytest.raises(InvalidChunkParameterError, match="Conflicting chunking configuration"):
+        fingerprint_file(p, require_fastcdc=True, use_fastcdc=False)
+
+    with pytest.raises(InvalidChunkParameterError, match="Conflicting chunking configuration"):
+        chunk_file(p, require_fastcdc=True, use_fastcdc=False)
+
+
+def test_boolean_chunk_parameters_rejected(tmp_path: Path):
+    """Boolean values are not valid chunk sizes."""
+    p = tmp_path / "bool.bin"
+    p.write_bytes(b"hello world")
+
+    with pytest.raises(InvalidChunkParameterError):
+        fingerprint_file(p, min_size=True, avg_size=1024, max_size=2048)
+    with pytest.raises(InvalidChunkParameterError):
+        fingerprint_file(p, min_size=512, avg_size=False, max_size=2048)
+    with pytest.raises(InvalidChunkParameterError):
+        fingerprint_file(p, min_size=512, avg_size=1024, max_size=True)
+
+
+def test_max_size_enforced_on_boundaries(tmp_path: Path, monkeypatch: Any):
+    """A raw boundary exceeding max_size raises InvalidChunkParameterError before reading."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "maxsize.bin"
+    p.write_bytes(b"hello world")  # 11 bytes
+
+    # Mock FastCDC to return a chunk larger than max_size (use small max_size)
+    def fake_oversized(path, min_size, avg_size, max_size):
+        return [(0, 999)]  # exceeds max_size=5
+
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_oversized)
+
+    # Track open() calls — sha256_file opens once for whole-file hash;
+    # chunk reading must not open again before max_size validation.
+    open_call_count = [0]
+    original_open = open
+
+    def counting_open(file, mode="rb", *args, **kwargs):
+        if isinstance(file, (str, Path)) and str(file).endswith("maxsize.bin"):
+            open_call_count[0] += 1
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", counting_open)
+
+    with pytest.raises(
+        InvalidChunkParameterError, match="exceeds maximum allowed size"
+    ):
+        fingerprint_file(p, min_size=1, avg_size=5, max_size=5)
+
+    assert open_call_count[0] == 1, (
+        "sha256_file opens once; chunk reading must not open again, "
+        f"got {open_call_count[0]} opens"
+    )
+
+
+def test_validation_before_hashing(tmp_path: Path, monkeypatch: Any):
+    """Invalid parameters are rejected before any file hashing occurs."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "nohash.bin"
+    p.write_bytes(b"hello world")
+
+    sha256_call_count = [0]
+    original_sha256 = hashing_module.sha256_file
+
+    def counting_sha256(path):
+        sha256_call_count[0] += 1
+        return original_sha256(path)
+
+    monkeypatch.setattr(hashing_module, "sha256_file", counting_sha256)
+
+    with pytest.raises(InvalidChunkParameterError):
+        fingerprint_file(p, min_size=0, avg_size=1024, max_size=2048)
+
+    assert sha256_call_count[0] == 0, (
+        f"Expected 0 sha256_file calls (validation before hashing), got {sha256_call_count[0]}"
+    )
+
+
+def test_os_error_propagates_during_fastcdc(tmp_path: Path, monkeypatch: Any):
+    """OSError from FastCDC boundary generation propagates unchanged, not converted to fallback."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "oserror.bin"
+    p.write_bytes(b"hello world")
+
+    def boom_oserror(path, min_size, avg_size, max_size):
+        raise OSError("simulated storage error")
+
+    monkeypatch.setattr(hashing_module, "fastcdc", boom_oserror)
+
+    # OSError must propagate, not become FixedSize fallback
+    with pytest.raises(OSError, match="simulated storage error"):
+        chunk_file(p, require_fastcdc=False)
+
+
+def test_memory_error_propagates_during_fastcdc(tmp_path: Path, monkeypatch: Any):
+    """MemoryError from FastCDC boundary generation propagates unchanged."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "memerr.bin"
+    p.write_bytes(b"hello world")
+
+    def boom_memory(path, min_size, avg_size, max_size):
+        raise MemoryError("simulated memory error")
+
+    monkeypatch.setattr(hashing_module, "fastcdc", boom_memory)
+
+    with pytest.raises(MemoryError, match="simulated memory error"):
+        chunk_file(p, require_fastcdc=False)
+
+
+def test_unstable_file_error_propagates_during_fastcdc(tmp_path: Path, monkeypatch: Any):
+    """UnstableFileError from FastCDC boundary generation propagates unchanged."""
+    import backupguard.hashing as hashing_module
+
+    p = tmp_path / "unstable.bin"
+    p.write_bytes(b"hello world")
+
+    def boom_unstable(path, min_size, avg_size, max_size):
+        raise UnstableFileError("simulated unstable file")
+
+    monkeypatch.setattr(hashing_module, "fastcdc", boom_unstable)
+
+    with pytest.raises(UnstableFileError, match="simulated unstable file"):
+        chunk_file(p, require_fastcdc=False)
+
+
+# ------------------------------------------------------------------
 # Additional tests for Issue fixes (third code review)
 # ------------------------------------------------------------------
 
@@ -692,11 +832,11 @@ def test_malformed_boundary_validated_before_reading(tmp_path: Path, monkeypatch
     p = tmp_path / "boundarycrash.bin"
     p.write_bytes(b"hello world")  # 11 bytes
 
-    # Mock FastCDC to return a boundary that exceeds file size
-    def fake_fastcdc_oversized(path, min_size, avg_size, max_size):
-        return [(0, 999999)]  # far exceeds 11-byte file
+    # Mock FastCDC to return chunks with a gap (passes max_size, fails coverage)
+    def fake_gap(path, min_size, avg_size, max_size):
+        return [(0, 5), (10, 5)]  # gap between offset 5 and 10
 
-    monkeypatch.setattr(hashing_module, "fastcdc", fake_fastcdc_oversized)
+    monkeypatch.setattr(hashing_module, "fastcdc", fake_gap)
 
     # Track whether open() was called — it should NOT be, because validation
     # happens before reading.
@@ -759,9 +899,8 @@ def test_chunking_version_none_when_fastcdc_not_used(tmp_path: Path):
 def test_fingerprint_requires_fastcdc_with_use_fastcdc_false_raises(
     tmp_path: Path, monkeypatch: Any
 ):
-    """require_fastcdc=True with use_fastcdc=False should still raise FastCDCUnavailableError
-    when fastcdc is not installed (explicit user selection doesn't override strict mode
-    when the library is genuinely absent and required)."""
+    """require_fastcdc=True with use_fastcdc=False is a conflicting configuration
+    and must raise InvalidChunkParameterError, protecting ablation benchmark validity."""
     import backupguard.hashing as hashing_module
 
     p = tmp_path / "strict.bin"
@@ -769,10 +908,8 @@ def test_fingerprint_requires_fastcdc_with_use_fastcdc_false_raises(
 
     monkeypatch.setattr(hashing_module, "fastcdc", None)
 
-    # use_fastcdc=False means we don't try FastCDC, so no error from unavailability
-    # but require_fastcdc=True means we demanded it - since we didn't use it, this
-    # is a degenerate case: fixed-size is used, no FastCDC error.
-    # The key behavior: use_fastcdc=False skips FastCDC entirely.
-    chunks, algo, reason = chunk_file(p, require_fastcdc=True, use_fastcdc=False)
-    assert algo == FIXED_SIZE
-    assert reason == "user_selected_fixed_size"
+    with pytest.raises(InvalidChunkParameterError, match="Conflicting chunking configuration"):
+        chunk_file(p, require_fastcdc=True, use_fastcdc=False)
+
+    with pytest.raises(InvalidChunkParameterError, match="Conflicting chunking configuration"):
+        fingerprint_file(p, require_fastcdc=True, use_fastcdc=False)

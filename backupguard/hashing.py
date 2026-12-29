@@ -161,11 +161,11 @@ def _validate_parameters(
     min_size: int, avg_size: int, max_size: int
 ) -> None:
     """Validate chunking parameters before any file processing."""
-    if not all(isinstance(v, int) for v in (min_size, avg_size, max_size)):
-        raise InvalidChunkParameterError(
-            f"Chunk sizes must be integers, got: "
-            f"min_size={min_size!r}, avg_size={avg_size!r}, max_size={max_size!r}"
-        )
+    for name, value in (("min_size", min_size), ("avg_size", avg_size), ("max_size", max_size)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise InvalidChunkParameterError(
+                f"Chunk size {name} must be an integer, got {value!r}"
+            )
     if not (0 < min_size <= avg_size <= max_size):
         raise InvalidChunkParameterError(
             f"Invalid chunk sizes: 0 < min_size({min_size}) <= "
@@ -204,6 +204,13 @@ def chunk_file(
         Useful for ablation benchmarks that need explicit algorithm
         selection without simulating a library failure.
     """
+    # Reject conflicting configuration before any file access.
+    if require_fastcdc and not use_fastcdc:
+        raise InvalidChunkParameterError(
+            "Conflicting chunking configuration: require_fastcdc=True "
+            "but use_fastcdc=False"
+        )
+
     # Validate parameters before any file access.
     _validate_parameters(min_size, avg_size, max_size)
 
@@ -226,6 +233,10 @@ def chunk_file(
             iterator = fastcdc(str(path), min_size, avg_size, max_size)
             raw_boundaries = _parse_fastcdc_iterator(iterator)
             algorithm = FASTCDC
+        except (OSError, MemoryError, UnstableFileError):
+            # Storage and memory errors must never trigger algorithm
+            # substitution or become FastCDC failures.
+            raise
         except Exception as exc:  # noqa: BLE001 - FastCDC is third-party API
             if require_fastcdc:
                 raise FastCDCUnavailableError(
@@ -251,7 +262,16 @@ def chunk_file(
     # ------------------------------------------------------------------
     # Stage 2: Validate ALL raw boundaries before reading any data.
     # Reject malformed descriptors before they can cause large reads.
+    # max_size is enforced before coverage so oversized chunks are
+    # caught even if they would also fail coverage validation.
     # ------------------------------------------------------------------
+    for _offset, _length in raw_boundaries:
+        if _length > max_size:
+            raise InvalidChunkParameterError(
+                f"Chunk exceeds maximum allowed size: "
+                f"length={_length} > max_size={max_size}"
+            )
+
     if not _boundaries_cover_file(raw_boundaries, size):
         raise ValueError(f"Invalid chunk coverage for {path}")
 
@@ -304,7 +324,21 @@ def fingerprint_file(
 
     These checks are best-effort, not a filesystem snapshot: a file could
     theoretically change between two reads and restore its metadata.
+
+    All parameters and the algorithm configuration are validated before
+    any file access or hashing occurs, so a large file with invalid
+    parameters is rejected immediately without wasting processing time.
     """
+    # Reject conflicting configuration before any file access.
+    if require_fastcdc and not use_fastcdc:
+        raise InvalidChunkParameterError(
+            "Conflicting chunking configuration: require_fastcdc=True "
+            "but use_fastcdc=False"
+        )
+
+    # Validate parameters before any file access or hashing.
+    _validate_parameters(min_size, avg_size, max_size)
+
     before = path.stat()
 
     file_sha = sha256_file(path)
