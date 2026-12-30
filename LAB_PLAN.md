@@ -29,7 +29,7 @@ purpose, and shows whether the real verifier notices.
 | L3 has no progress callback | Count the bytes really read by wrapping the store in the Lab's own process. `verify.py` stays as it is |
 | The audit lists damaged chunks, not healthy ones | A chunk turns green only when the audit says its whole file is `VERIFIED` |
 | Chunks average 1 MiB and the backup command has no setting for it | 10,000 chunks come from 10,000 small files |
-| Permission and connection faults depend on the computer | Simulated store errors in the Lab's own process, labelled as simulated |
+| Permission faults, killed checks and originals that change during a check depend on the computer or on timing | `worker.py` runs the unchanged L3 while the storage or the original misbehaves; labelled as simulated |
 
 ## Sprints
 
@@ -37,7 +37,7 @@ purpose, and shows whether the real verifier notices.
 |---|---|---|
 | 1 | Sandbox, dataset generation, real backup with a clean L3 control | Done |
 | 2 | Fault injection, separate fault record, timestamp baselines | Done |
-| 3 | L3 results compared with the fault record | |
+| 3 | L3 results compared with the fault record | Done |
 | 4 | Web page and live controls | |
 | 5 | Chunk map and bit view | |
 | 6 | Live progress, CPU and memory | |
@@ -113,3 +113,31 @@ Left for Sprint 3, because they happen while L3 is running: permission denied,
 interrupted check, and an original that changes during the check. L3
 writes no audit file for a disconnected store, so that status must be read from
 the command's output.
+
+## Sprint 3 results (2026-12-31)
+
+`Experiment.verify()` runs both timestamp checks and the real L3 on the same
+files, and compares L3's findings with the damage record after L3 has ended.
+
+- 23 of 23 faults got the expected status with no false alarm, one run each.
+- For the 8 silent faults and the truncated file, L3 named exactly the damaged chunks.
+- A healthy backup was reported as healthy.
+- Damage was also named correctly in a one-byte file and in files with Unicode or very long names.
+
+The three faults added in this sprint happen while L3 is running, and are simulated:
+
+| Fault | L3 | Outcome |
+|---|---|---|
+| Storage refuses to let a file be read | `PERMISSION_DENIED` | inconclusive |
+| Original keeps changing | `UNSTABLE_FILE` | inconclusive |
+| Check killed part-way | no result; the Lab shows `INTERRUPTED` | inconclusive |
+
+"Inconclusive" is counted as neither found nor healthy. `INTERRUPTED` is the
+Lab's own label for a check that ended without reporting anything.
+
+L3 names the damaged **chunk**, not the exact bit. The page must show the
+injected position and the detected chunk as two different things.
+
+Tests: 216 for the Lab, 482 existing ones, all passing.
+
+Files: `worker.py`, `scoring.py`; `verification_adapter.py`, `fault_injector.py` and `experiment.py` extended.
