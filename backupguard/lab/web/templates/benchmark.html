@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% macro chart(id, title, note) %}
+<div class="col-lg-6"><section class="lab-card h-100"><h2>{{ title }}</h2><div class="bars" id="{{ id }}"></div><p class="lab-note mb-0">{{ note }}</p></section></div>
+{% endmacro %}
+{% block main %}
+<form class="lab-card" id="form">
+  <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+    <h1 class="h5 mb-0 me-auto">Benchmark: L3 against timestamp checks</h1>
+    <a class="btn btn-sm btn-outline-secondary disabled" id="export-json" href="/api/benchmark/export?format=json" download>JSON</a>
+    <a class="btn btn-sm btn-outline-secondary disabled" id="export-csv" href="/api/benchmark/export?format=csv" download>CSV</a>
+    <button class="btn btn-sm btn-outline-warning" id="cancel" type="button" disabled>Cancel</button>
+    <button class="btn btn-sm btn-success" id="run" disabled>Run benchmark</button>
+  </div>
+  <p class="lab-note">Each trial makes a new backup and damages it; every third backup stays healthy. All methods then check the same files.
+    The seed decides the files and the damage, so the same settings give the same trials.</p>
+  <div class="row g-3">
+    <div class="col-6 col-lg-3"><label class="form-label" for="trials">Trials (up to {{ max_trials }})</label>
+      <select class="form-select" id="trials">{% for n in (10, 30, 50, 100) %}<option {% if n == 30 %}selected{% endif %}>{{ n }}</option>{% endfor %}</select></div>
+    <div class="col-6 col-lg-3"><label class="form-label" for="mix">Damage</label>
+      <select class="form-select" id="mix"><option value="all">All classes, F1 to F10</option><option value="silent">Silent damage only</option></select></div>
+    <div class="col-6 col-lg-3"><label class="form-label" for="dataset">Files</label>
+      <select class="form-select" id="dataset"><option value="mixed">6 files, 0 bytes to 5 MiB</option><option value="large">One file of 100 MiB</option></select></div>
+    <div class="col-6 col-lg-3"><label class="form-label" for="seed">Random seed</label>
+      <input class="form-control" id="seed" type="number" min="0" value="{{ seed }}" required></div>
+  </div>
+  <div class="progress mt-3" role="progressbar" aria-label="Trials finished" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-bar" id="bar"></div></div>
+  <p class="mono mt-2 mb-0" id="status" role="status">Loading</p>
+  <p class="lab-problem mt-2 mb-0" id="problem" role="alert" hidden></p>
+</form>
+
+<div id="results" hidden>
+  <p class="lab-note mt-3 mb-0" id="scope"></p>
+  <div class="row g-3 mt-0">
+    {{ chart("chart-detection", "Detection rate", "Share of the damaged backups for which the method reported a problem. A check without an answer does not count as found.") }}
+    {{ chart("chart-time", "Median time of one check", "L3 runs as its own program, so its time includes starting Python. The timestamp checks run inside the server.") }}
+    {{ chart("chart-memory", "Highest memory", "The timestamp checks run inside the server, so their memory cannot be told apart.") }}
+    {{ chart("chart-read", "File contents read in each trial", "Timestamp checks never open a file. L3 reads every stored copy and every original.") }}
+  </div>
+  <section class="lab-card mt-3">
+    <h2>All figures</h2>
+    <div class="table-responsive" tabindex="0" role="group" aria-label="All figures">
+      <table class="table table-sm mono mb-0 lab-table">
+        <thead><tr><th scope="col">Figure</th><th scope="col">Timestamp only</th><th scope="col">Timestamp and size</th><th scope="col">BackupGuard L3</th></tr></thead>
+        <tbody id="figures"></tbody>
+      </table>
+    </div>
+    <p class="lab-note mb-0">"Undefined" means that the figure would need a division by zero. L1 and L2: NOT IMPLEMENTED, so they have no figures here.</p>
+  </section>
+  <section class="lab-card mt-3">
+    <h2>Damage found, by kind</h2>
+    <div class="table-responsive" tabindex="0" role="group" aria-label="Damage found by kind">
+      <table class="table table-sm mono mb-0 lab-table">
+        <thead><tr><th scope="col">Damage</th><th scope="col">Timestamp only</th><th scope="col">Timestamp and size</th><th scope="col">BackupGuard L3</th></tr></thead>
+        <tbody id="faults"></tbody>
+      </table>
+    </div>
+    <p class="lab-note mb-0">Silent damage (F1 and F2) leaves time and size unchanged, so timestamp checks miss it by design.</p>
+  </section>
+  <section class="lab-card mt-3">
+    <h2>Statuses of L3: expected and reported</h2>
+    <div class="table-responsive" tabindex="0" role="group" aria-label="Expected and reported statuses">
+      <table class="table table-sm mono mb-0 lab-table matrix"><thead id="matrix-head"></thead><tbody id="matrix"></tbody></table>
+    </div>
+  </section>
+  <section class="lab-card mt-3"><h2>To repeat this benchmark</h2><dl class="lab-facts" id="environment"></dl></section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/session.js" defer></script>
+<script src="/static/page.js" defer></script>
+<script src="/static/progress.js" defer></script>
+<script src="/static/benchmark.js" defer></script>
+{% endblock %}

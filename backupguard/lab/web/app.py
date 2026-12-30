@@ -17,7 +17,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -35,13 +35,15 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..dataset_generator import DEFAULT_SEED, MIB, SINGLE_SIZES, DatasetSpec
+from ..benchmark import MAX_TRIALS, Plan, as_csv
 from ..edge_cases import CASES, find
 from ..experiment import InvalidAction
 from ..fault_injector import MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
 from ..sandbox import LabError, delete_abandoned
+from ..stress import WORKLOADS, custom
 from .chunks import chunk, chunk_map
 from .settings import Settings
-from .views import compare, edge_cases, file_name, hide_path, snapshot
+from .views import compare, edge_cases, file_name, hide_path, snapshot, stress
 from .visitors import ServerBusy, Visitor, Visitors
 
 HERE = Path(__file__).parent
@@ -57,9 +59,11 @@ TABS = {
     "/stress": "Stress Testing",
     "/benchmarks": "Benchmark Results",
 }
-PLANNED = {
-    "/stress": ("Sprint 8", "Large files, thousands of files and 10,000 chunks."),
-    "/benchmarks": ("Sprint 8", "Repeated trials comparing L3 with timestamp checks."),
+TEMPLATES = {
+    "/": "experiment.html",
+    "/edge-cases": "edge_cases.html",
+    "/stress": "stress.html",
+    "/benchmarks": "benchmark.html",
 }
 
 SECURITY_HEADERS = {
@@ -91,6 +95,18 @@ class InjectBody(_Body):
 
 class CaseBody(_Body):
     number: int | None = None  # None: every case
+
+
+class StressBody(GenerateBody):
+    workload: str  # the id of a workload, or "custom" with the fields above
+    kind: str = "many"
+
+
+class BenchmarkBody(_Body):
+    trials: int = 30
+    mix: str = "all"
+    dataset: str = "mixed"
+    seed: int = DEFAULT_SEED
 
 
 class LoginBody(_Body):
@@ -203,12 +219,9 @@ def create_app(settings: Settings) -> FastAPI:
         context = {
             "tabs": TABS, "path": path, "token": visitor.token, "login": settings.password is not None,
         }
-        if path in PLANNED:
-            context["sprint"], context["plan"] = PLANNED[path]
-            response = templates.TemplateResponse(request, "planned.html", context)
-        elif path == "/edge-cases":
-            response = templates.TemplateResponse(request, "edge_cases.html", context)
-        else:
+        if path == "/benchmarks":
+            context.update(max_trials=MAX_TRIALS, seed=DEFAULT_SEED)
+        elif path != "/edge-cases":
             largest = min(settings.max_file_mib, settings.max_total_mib)
             context.update(
                 sizes=[s // MIB for s in SINGLE_SIZES if s // MIB <= largest],
@@ -224,7 +237,7 @@ def create_app(settings: Settings) -> FastAPI:
                     ("Simulated: happens during the check", SIMULATED),
                 ],
             )
-            response = templates.TemplateResponse(request, "experiment.html", context)
+        response = templates.TemplateResponse(request, TEMPLATES[path], context)
         set_cookie(response, visitor_id)
         return response
 
@@ -268,13 +281,8 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.post("/api/generate", status_code=202)
     def generate(body: GenerateBody, visitor: Editor) -> dict[str, bool]:
-        if body.size > settings.max_file_mib * MIB:
-            raise LabError(f"files may be up to {settings.max_file_mib} MiB here")
-        if body.count > settings.max_files:
-            raise LabError(f"a dataset may have up to {settings.max_files} files here")
         spec = DatasetSpec(body.kind, body.size, body.count, body.seed)
-        if spec.total_size > settings.max_total_mib * MIB:
-            raise LabError(f"a dataset may be up to {settings.max_total_mib} MiB here")
+        settings.check(spec)
         visitor.start("generate", lambda: visitor.experiment.generate(spec))
         return {"ok": True}
 
@@ -332,14 +340,59 @@ def create_app(settings: Settings) -> FastAPI:
     @app.post("/api/edge-cases/run", status_code=202)
     def run_edge_cases(body: CaseBody, visitor: Editor) -> dict[str, bool]:
         every = [case.number for case in CASES if case.implemented]
-        visitor.start_suite(every if body.number is None else [body.number])
+        visitor.start_job(visitor.suite, every if body.number is None else [body.number])
         return {"ok": True}
 
     @app.post("/api/edge-cases/cancel")
     def cancel_edge_cases(visitor: Editor) -> dict[str, bool]:
         return {"ok": visitor.suite.cancel()}
 
+    @app.post("/api/stress/run", status_code=202)
+    def run_stress(body: StressBody, visitor: Editor) -> dict[str, bool]:
+        if body.workload == "custom":
+            workload = custom(DatasetSpec(body.kind, body.size, body.count, body.seed))
+        else:
+            workload = next((w for w in WORKLOADS if w.id == body.workload), None)
+            if workload is None:
+                raise LabError("no such workload")
+        settings.check(workload.dataset)
+        visitor.start_job(visitor.stress, workload)
+        return {"ok": True}
+
+    @app.post("/api/stress/cancel")
+    def cancel_stress(visitor: Editor) -> dict[str, bool]:
+        return {"ok": visitor.stress.cancel()}
+
+    @app.post("/api/benchmark/run", status_code=202)
+    def run_benchmark(body: BenchmarkBody, visitor: Editor) -> dict[str, bool]:
+        visitor.start_job(visitor.benchmark, Plan(body.trials, body.mix, body.dataset, body.seed))
+        return {"ok": True}
+
+    @app.post("/api/benchmark/cancel")
+    def cancel_benchmark(visitor: Editor) -> dict[str, bool]:
+        return {"ok": visitor.benchmark.cancel()}
+
     # Results
+
+    @app.get("/api/stress")
+    def stress_runs(visitor: Reader) -> dict[str, Any]:
+        return stress(visitor, settings)
+
+    @app.get("/api/benchmark")
+    def benchmark(visitor: Reader) -> dict[str, Any]:
+        busy = visitor.busy
+        return {"busy": busy, "report": visitor.benchmark.report()}
+
+    @app.get("/api/benchmark/export")
+    def export_benchmark(visitor: Reader, format: Literal["json", "csv"] = "json") -> Response:
+        report = visitor.benchmark.export()
+        if report is None or not report["finished_trials"]:
+            raise InvalidAction("there is no benchmark to export yet")
+        name = f'attachment; filename="backupguard-benchmark.{format}"'
+        if format == "csv":
+            return Response(as_csv(report), 200, {"content-disposition": name}, "text/csv")
+        text = json.dumps(report, indent=2)
+        return Response(text, 200, {"content-disposition": name}, "application/json")
 
     @app.get("/api/edge-cases")
     def all_edge_cases(visitor: Reader) -> dict[str, Any]:

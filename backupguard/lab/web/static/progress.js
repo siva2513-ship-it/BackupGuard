@@ -61,5 +61,5 @@ const progressView = (() => {
     }));
   }
 
-  return { update, usage };
+  return { update, usage, amount, speed, time };
 })();

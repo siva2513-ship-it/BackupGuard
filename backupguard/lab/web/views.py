@@ -18,8 +18,10 @@ from ...status import VERIFIED
 from ..edge_cases import CASES
 from ..experiment import Experiment, InvalidAction, State
 from ..fault_injector import NotPossible
-from ..sandbox import SandboxError
+from ..sandbox import LabError, SandboxError, require_space
 from ..scoring import baseline_outcome
+from ..stress import WORKLOADS
+from .settings import Settings
 from .visitors import Visitor
 
 MAX_FILES_LISTED = 200
@@ -37,7 +39,7 @@ def snapshot(visitor: Visitor) -> dict[str, Any]:
         "state": state.value,
         "allowed": allowed,
         "message": hide_path(exp, visitor.message) if visitor.message else None,
-        "edge_cases_running": visitor.suite_running,
+        "running_job": visitor.running_job,
         "experiment_id": box.experiment_id if box else None,
         "dataset": exp.dataset,
         "backup": {k: v for k, v in summary.items() if k != "sha256"} if summary else None,
@@ -61,7 +63,7 @@ def _state_and_allowed(visitor: Visitor) -> tuple[State, list[str]]:
 def edge_cases(visitor: Visitor) -> dict[str, Any]:
     """Every edge case with the result of its last run, if there is one."""
     suite, shown = visitor.suite, []
-    running = visitor.suite_running  # first: when it is False, the results are final
+    running = suite.running  # first: when it is False, the results are final
     for case in CASES:
         state, result = suite.state(case), suite.result(case.number)
         shown.append({
@@ -78,6 +80,25 @@ def edge_cases(visitor: Visitor) -> dict[str, Any]:
             "l3_seconds": result.l3_seconds if result else None,
         })
     return {"running": running, "busy": visitor.busy, "cases": shown}
+
+
+def stress(visitor: Visitor, settings: Settings) -> dict[str, Any]:
+    """The workloads, which of them may run here, and the finished runs."""
+    busy, job = visitor.busy, visitor.stress
+    live, workloads = job.live(), []
+    for w in () if busy else WORKLOADS:  # the page keeps the list it has
+        try:
+            settings.check(w.dataset)
+            require_space(w.space_needed, settings.root)
+            problem = None
+        except LabError as exc:
+            problem = str(exc)
+        workloads.append({
+            "id": w.id, "name": w.name, "files": w.files, "bytes": w.dataset.total_size,
+            "space_needed": w.space_needed, "problem": problem,
+        })
+    return {"busy": busy, "running": job.running, "live": live, "runs": job.runs,
+            "workloads": workloads or None}
 
 
 def file_name(exp: Experiment, number: int | None) -> str | None:

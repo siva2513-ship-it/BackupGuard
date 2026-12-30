@@ -81,6 +81,19 @@ body { font-size: .925rem; }
 .bits .changed { color: #fff; font-weight: 800; border: 2px solid #fff; }
 .bits.after .changed { background: #B91C1C; }
 
+.bars { display: grid; gap: .8rem; }
+.bar-name { font-size: .8rem; margin-bottom: .2rem; }
+.bar-track { display: flex; align-items: center; gap: .5rem; }
+.bar { flex-shrink: 0; min-width: 2px; height: 1rem; background: var(--lab-primary); border-radius: 0 4px 4px 0; }
+.bar-text { flex-shrink: 0; font: 600 .8rem var(--bs-font-monospace); }
+.bar-note { margin-top: .15rem; font-size: .75rem; color: var(--lab-muted); }
+.lab-table { --bs-table-bg: transparent; }
+.lab-table th { font-weight: 500; color: var(--lab-muted); }
+.lab-table tbody th { color: inherit; }
+.lab-table td, .lab-table th { padding: .4rem .6rem; vertical-align: middle; }
+.matrix td { text-align: center; } .matrix thead th { font-size: .7rem; }
+.matrix td.wrong { outline: 2px solid var(--lab-corrupted); outline-offset: -2px; font-weight: 700; }
+
 .case-groups h2 { font-size: 1rem; font-weight: 600; margin: 1.5rem 0 .75rem; }
 .cases { display: grid; grid-template-columns: repeat(auto-fill, minmax(17.5rem, 1fr)); gap: .75rem; }
 .case { display: flex; flex-direction: column; padding: .85rem 1rem; background: var(--lab-card); border: 1px solid var(--lab-line); border-left-width: 3px; border-radius: .6rem; }

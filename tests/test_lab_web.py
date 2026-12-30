@@ -427,8 +427,8 @@ def test_pages(client):
     page = client.get("/").text
     for fault in FAULTS:
         assert f'value="{fault}"' in page
-    for path in ("/stress", "/benchmarks"):
-        assert "NOT IMPLEMENTED" in client.get(path).text
+    assert "Run custom test" in client.get("/stress").text
+    assert "L1 and L2: NOT IMPLEMENTED" in client.get("/benchmarks").text
 
 
 def test_pages_work_without_internet_and_without_inline_code(client):
@@ -657,7 +657,7 @@ def test_edge_case_page_and_one_case(client):
     # One thing at a time for each visitor, on both pages.
     assert client.post("/api/edge-cases/run", {"number": 7}).status_code == 409
     assert client.post("/api/generate", {"kind": "single", "size": 1}).status_code == 409
-    assert client.state()["edge_cases_running"] is True and client.state()["allowed"] == []
+    assert client.state()["running_job"] == "edge cases" and client.state()["allowed"] == []
 
     after = _wait_for_cases(client)
     assert (after[6]["state"], after[6]["actual"]) == ("PASSED", ["CORRUPTED"])
@@ -699,8 +699,88 @@ def test_edge_cases_need_the_token_and_a_free_place(serve):
     assert first.post("/api/edge-cases/run", {}).status_code == 202
     assert second.post("/api/edge-cases/run", {"number": 1}).status_code == 503
     assert {c["state"] for c in _cases(second)["cases"]} == {"NOT RUN", "NOT IMPLEMENTED"}
-    assert second.state()["edge_cases_running"] is False
+    assert second.state()["running_job"] is None
     first.post("/api/edge-cases/cancel")
     _wait_for_cases(first)
     assert second.post("/api/edge-cases/run", {"number": 1}).status_code == 202
     assert _wait_for_cases(second)[1]["state"] == "PASSED"
+
+
+# Stress tests and benchmark
+
+
+def _finish(client, path):
+    deadline = time.monotonic() + 60
+    while client.get(path).json()["busy"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    return client.get(path).json()
+
+
+def test_stress_page(client):
+    ready = client.get("/api/stress").json()
+    assert len(ready["workloads"]) == 6 and ready["runs"] == [] and ready["live"] is None
+    body = {"workload": "custom", "kind": "many", "size": 300 * 1024, "count": 200}
+    assert client.post("/api/stress/run", body).status_code == 202
+    during = client.get("/api/stress").json()
+    assert during["running"] and during["live"]["name"] == "Custom: 200 files of 300 KiB"
+    # One thing at a time for each visitor, on every page.
+    assert client.state()["running_job"] == "stress test"
+    assert client.post("/api/benchmark/run", {}).status_code == 409
+    assert client.post("/api/edge-cases/run", {}).status_code == 409
+    (run,) = _finish(client, "/api/stress")["runs"]
+    assert (run["state"], run["files"]) == ("PASSED", 200)
+    assert client.state()["running_job"] is None
+
+
+@pytest.mark.parametrize("body", [
+    {"workload": "../x"}, {"workload": "custom", "kind": "single", "size": 0},
+    {"workload": "custom", "kind": "x"}, {"workload": "custom", "size": 9 * 1024 * MIB},
+    {"workload": "files-1000"}, {"workload": "custom", "size": 1, "count": 11},
+])
+def test_stress_tests_keep_to_the_limits(serve, body):
+    client = Client(serve(max_files=10, max_file_mib=50, max_total_mib=50)[0]).open()
+    assert client.post("/api/stress/run", body).status_code == 400
+    shown = client.get("/api/stress").json()
+    assert not shown["busy"] and shown["runs"] == []
+    assert all(w["problem"] for w in shown["workloads"])
+
+
+def test_benchmark_page(client):
+    assert client.get("/api/benchmark").json() == {"busy": False, "report": None}
+    assert client.get("/api/benchmark/export").status_code == 409
+    assert client.post("/api/benchmark/run", {"trials": 5}).status_code == 202
+    report = _finish(client, "/api/benchmark")["report"]
+    assert report["complete"] and "trials" not in report
+    assert report["methods"]["l3"]["detection_rate"] == 1
+    saved = client.get("/api/benchmark/export?format=json")
+    assert len(saved.json()["trials"]) == 5 and saved.json()["plan"]["seed"] == 42
+    table = client.get("/api/benchmark/export?format=csv")
+    assert table.headers["content-type"].startswith("text/csv") and table.text.count("\n") == 16
+    assert "attachment" in table.headers["content-disposition"]
+    assert client.get("/api/benchmark/export?format=exe").status_code == 422
+
+
+@pytest.mark.parametrize("body, code", [
+    ({"trials": 101}, 400), ({"trials": 0}, 400), ({"mix": "x"}, 400), ({"trials": "9"}, 422),
+    ({"command": "rm"}, 422),
+])
+def test_bad_benchmarks_are_refused(client, body, code):
+    assert client.post("/api/benchmark/run", body).status_code == code
+    assert client.get("/api/benchmark").json()["report"] is None
+
+
+def test_jobs_need_the_token_and_can_be_cancelled(client):
+    token, client.token = client.token, None
+    for path, body in (("stress/run", {"workload": "files-100"}), ("stress/cancel", None),
+                       ("benchmark/run", {}), ("benchmark/cancel", None)):
+        assert client.post(f"/api/{path}", body).status_code == 403
+    assert client.state()["running_job"] is None
+    client.token = token
+    for page, body in (("stress", {"workload": "files-1000"}), ("benchmark", {"trials": 100})):
+        assert client.post(f"/api/{page}/run", body).status_code == 202
+        assert client.post(f"/api/{page}/cancel").json() == {"ok": True}
+        shown = _finish(client, f"/api/{page}")
+        assert client.post(f"/api/{page}/cancel").json() == {"ok": False}
+    assert shown["report"]["cancelled"]
+    assert client.get("/api/stress").json()["runs"][0]["state"] == "CANCELLED"

@@ -12,7 +12,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..dataset_generator import MAX_FILE_SIZE, MAX_FILES, MAX_TOTAL_SIZE, MAX_UPLOAD_SIZE, MIB
+from ..dataset_generator import (
+    MAX_FILE_SIZE,
+    MAX_FILES,
+    MAX_TOTAL_SIZE,
+    MAX_UPLOAD_SIZE,
+    MIB,
+    DatasetSpec,
+)
 from ..sandbox import LabError
 
 LOCAL = {"localhost", "127.0.0.1"}
@@ -55,6 +62,16 @@ class Settings:
         for name, highest in limits.items():
             if not 1 <= getattr(self, name) <= highest:
                 raise LabError(f"LAB_{name.upper()} must be 1 to {highest}")
+
+    def check(self, spec: DatasetSpec) -> None:
+        """Raise if this server does not allow a dataset of this size."""
+        files = spec.files()
+        if max(size for _, size in files) > self.max_file_mib * MIB:
+            raise LabError(f"files may be up to {self.max_file_mib} MiB here")
+        if len(files) > self.max_files:
+            raise LabError(f"a dataset may have up to {self.max_files} files here")
+        if spec.total_size > self.max_total_mib * MIB:
+            raise LabError(f"a dataset may be up to {self.max_total_mib} MiB here")
 
     @property
     def public(self) -> bool:

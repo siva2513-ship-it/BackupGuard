@@ -48,7 +48,11 @@ WORKLOADS = (
 def custom(dataset: DatasetSpec) -> Workload:
     if dataset.total_size == 0:
         raise LabError("a stress test needs files with content")
-    return Workload("custom", "Custom", dataset)
+    count, size = len(dataset.files()), dataset.size
+    unit = f"{size / MIB:,.4g} MiB" if size >= MIB else f"{size / KIB:,.4g} KiB"
+    names = {"single": f"one file of {unit}", "many": f"{count:,} files of {unit}",
+             "mixed": f"{count:,} files of mixed sizes", "edge": "difficult names and sizes"}
+    return Workload("custom", f"Custom: {names[dataset.kind]}", dataset)
 
 
 class StressTest(Job):

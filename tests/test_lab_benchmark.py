@@ -99,6 +99,13 @@ def test_plan_covers_every_fault_class_and_healthy_backups():
     assert Plan(10).trial(9) == Plan(100).trial(9)  # a longer run continues a shorter one
 
 
+def test_every_trial_has_its_own_files_and_place():
+    trials = [Plan(30).trial(n) for n in range(30)]
+    assert len({dataset.seed for dataset, _ in trials}) == 30
+    positions = [fault.position for _, fault in trials if fault]
+    assert len(set(positions)) == 20 and min(positions) < 25 and max(positions) > 75
+
+
 @pytest.mark.parametrize("bad", [
     {"trials": 0}, {"trials": 101}, {"trials": True}, {"trials": 1.5}, {"mix": "x"},
     {"dataset": "../x"}, {"seed": -1}, {"seed": 2**53},
@@ -164,6 +171,36 @@ def test_a_wrong_verifier_gets_bad_figures(root, monkeypatch):
     assert l3["classification_accuracy"] == pytest.approx(1 / 3)
 
 
+def test_a_stress_test_fails_if_l3_misses_the_damage(root, monkeypatch):
+    real = engine.run_verify
+
+    def always_healthy(box, *args, **kwargs):
+        result = real(box, *args, **kwargs)
+        for finding in result.findings:
+            finding["status"] = "VERIFIED"
+        return result
+
+    monkeypatch.setattr(engine, "run_verify", always_healthy)
+    stress = StressTest(root)
+    stress.prepare(custom(DatasetSpec("single", size=MIB)))
+    stress.run()
+    assert stress.runs[0]["state"] == "FAILED" and stress.runs[0]["observed"] == ["VERIFIED"]
+
+
+def test_a_cancel_between_two_steps_is_not_lost(root, monkeypatch):
+    stress = StressTest(root)
+    real = job_module.Experiment.create_backup
+
+    def then_cancel(exp):
+        real(exp)
+        assert stress.cancel() is True  # no step is running at this moment
+
+    monkeypatch.setattr(job_module.Experiment, "create_backup", then_cancel)
+    stress.prepare(custom(DatasetSpec("single", size=MIB)))
+    stress.run()
+    assert stress.runs[0]["state"] == "CANCELLED" and "verify" not in stress.runs[0]["steps"]
+
+
 def test_a_broken_trial_is_reported_and_left_out(root, monkeypatch):
     real, calls = engine.run_backup, []
 
@@ -215,7 +252,7 @@ def test_workloads_are_the_ones_asked_for():
 def test_stress_run_is_measured(root):
     stress = StressTest(root)
     stress.prepare(custom(DatasetSpec("many", size=300 * KIB, count=20)))
-    assert stress.live()["name"] == "Custom"
+    assert stress.live()["name"] == "Custom: 20 files of 300 KiB"
     stress.run()
     (run,) = stress.runs
     assert run["state"] == "PASSED" and run["observed"] == ["CORRUPTED"] and run["located"]

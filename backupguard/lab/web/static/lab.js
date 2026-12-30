@@ -98,9 +98,9 @@ function show(state) {
   $("experiment-id").textContent = state.experiment_id ? `experiment ${state.experiment_id}` : "";
   for (const name of ACTIONS) $(name).disabled = !state.allowed.includes(name);
   if (state.message) problem(state.message);
-  if (state.edge_cases_running) problem("Edge cases are running; the controls work again when they have ended.");
+  if (state.running_job) problem(`The ${state.running_job} page is working; the controls work again when it has ended.`);
   else if (otherRunning) problem("");
-  otherRunning = state.edge_cases_running;
+  otherRunning = Boolean(state.running_job);
 
   const files = JSON.stringify(state.files);
   if (files !== filesShown) {

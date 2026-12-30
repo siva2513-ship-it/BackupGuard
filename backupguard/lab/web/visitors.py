@@ -8,9 +8,12 @@ import threading
 import time
 from collections.abc import Callable
 
+from ..benchmark import Benchmark
 from ..edge_cases import Suite
 from ..experiment import Experiment, InvalidAction, State
+from ..job import Job
 from ..sandbox import LabError
+from ..stress import StressTest
 from .settings import Settings
 
 log = logging.getLogger(__name__)
@@ -24,8 +27,10 @@ class ServerBusy(LabError):
 class Visitor:
     def __init__(self, settings: Settings, slots: threading.Semaphore) -> None:
         self.experiment = Experiment(settings.root)
-        self.suite = Suite(settings.root)  # the edge cases, each in its own sandbox
-        self.suite_running = False
+        # The other pages. They make their own sandboxes.
+        self.suite = Suite(settings.root)
+        self.stress = StressTest(settings.root)
+        self.benchmark = Benchmark(settings.root)
         self.token = secrets.token_urlsafe(32)  # sent back with every change
         self.message: str | None = None  # why the last action did not work
         self.last_seen = time.monotonic()
@@ -54,23 +59,17 @@ class Visitor:
                 raise InvalidAction(f"cannot {action} while the experiment is {state}")
             self._launch(call)
 
-    def start_suite(self, numbers: list[int]) -> None:
-        """Run edge cases in the background. A visitor runs one thing at a time."""
+    @property
+    def running_job(self) -> str | None:
+        jobs = {"edge cases": self.suite, "stress test": self.stress, "benchmark": self.benchmark}
+        return next((name for name, job in jobs.items() if job.running), None)
+
+    def start_job(self, job: Job, work: object) -> None:
+        """Run ``job`` in the background. A visitor runs one thing at a time."""
         with self.lock:
             if self.closed or self.busy:
                 raise InvalidAction("wait until the running operation has ended, or cancel it")
-
-            def run() -> None:
-                try:
-                    self.suite.run()
-                finally:
-                    self.suite_running = False
-
-            def prepare() -> None:
-                self.suite.prepare(numbers)
-                self.suite_running = True
-
-            self._launch(run, prepare)
+            self._launch(job.run, lambda: job.prepare(work))
 
     def _launch(
         self, call: Callable[[], object], prepare: Callable[[], None] | None = None
@@ -103,9 +102,13 @@ class Visitor:
             self._slots.release()
 
     def _too_long(self) -> None:
-        self.suite.cancel()
+        self._cancel_jobs()
         if self.experiment.cancel():
             self.experiment.log("WARNING", f"stopped: longer than {self._limit // 60} minutes")
+
+    def _cancel_jobs(self) -> None:
+        for job in (self.suite, self.stress, self.benchmark):
+            job.cancel()
 
     def reset(self) -> None:
         with self.lock:
@@ -118,7 +121,7 @@ class Visitor:
         """Stop whatever is running and delete the experiment."""
         self.closed = True
         self.experiment.cancel()
-        self.suite.cancel()
+        self._cancel_jobs()
         if self._thread:
             self._thread.join(timeout=30)
         try:

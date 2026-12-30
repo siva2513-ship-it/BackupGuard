@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block main %}
+<section class="lab-card mb-3">
+  <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+    <h1 class="h5 mb-0 me-auto">Stress tests</h1>
+    <button class="btn btn-sm btn-outline-warning" id="cancel" type="button" disabled>Cancel</button>
+  </div>
+  <p class="lab-note">Each test generates the files, backs them up, checks the clean backup, flips one bit in one file,
+    and lets the real L3 look for it. It passes if L3 reports CORRUPTED for that file and nothing else. The files are deleted afterwards.</p>
+  <p class="mono mb-0" id="running" role="status">Loading</p>
+  <p class="lab-problem mt-2 mb-0" id="problem" role="alert" hidden></p>
+</section>
+{% include "progress.html" %}
+<div class="row g-3">
+  <div class="col-lg-8"><section class="lab-card h-100">
+    <h2>Workloads</h2>
+    <div class="table-responsive" tabindex="0" role="group" aria-label="Workloads">
+      <table class="table table-sm mono mb-0 lab-table">
+        <thead><tr><th scope="col">Files</th><th scope="col">Size</th><th scope="col">Disk space needed</th><th scope="col">Can run here</th><th scope="col"><span class="visually-hidden">Start</span></th></tr></thead>
+        <tbody id="workloads"></tbody>
+      </table>
+    </div>
+    <p class="lab-note mb-0">10,000 files take 3 to 4 minutes, and 4 GiB about 1.5 minutes, on the development laptop.</p>
+  </section></div>
+  <div class="col-lg-4"><form class="lab-card h-100" id="custom">
+    <h2>Custom</h2>
+    <label class="form-label" for="kind">Files</label>
+    <select class="form-select" id="kind">
+      <option value="many">Many files of one size</option><option value="single">One file</option><option value="mixed">Mixed sizes</option>
+    </select>
+    <div class="mt-2" id="size-box"><label class="form-label" for="size">Size of each file in KiB</label>
+      <input class="form-control" id="size" type="number" min="1" max="{{ largest * 1024 }}" value="1024" required></div>
+    <div class="mt-2" id="count-box"><label class="form-label" for="count">Number of files (up to {{ max_files }})</label>
+      <input class="form-control" id="count" type="number" min="1" max="{{ max_files }}" value="50" required></div>
+    <label class="form-label mt-2" for="seed">Random seed</label>
+    <input class="form-control" id="seed" type="number" min="0" value="{{ seed }}" required>
+    <p class="lab-note">Up to {{ max_total }} MiB in total.</p>
+    <button class="btn btn-success w-100" id="custom-run" disabled>Run custom test</button>
+  </form></div>
+</div>
+
+<div id="results" hidden>
+  <section class="lab-card mt-3"><h2 id="last-name"></h2><div class="bars" id="chart-steps"></div></section>
+  <div class="row g-3 mt-0" id="charts">
+    <div class="col-lg-6"><section class="lab-card h-100"><h2>Highest memory of the L3 check</h2><div class="bars" id="chart-memory"></div></section></div>
+    <div class="col-lg-6"><section class="lab-card h-100"><h2>Speed of the L3 check</h2><div class="bars" id="chart-speed"></div></section></div>
+  </div>
+  <section class="lab-card mt-3">
+    <h2>Runs</h2>
+    <div class="table-responsive" tabindex="0" role="group" aria-label="Finished runs">
+      <table class="table table-sm mono mb-0 lab-table">
+        <thead><tr><th scope="col">Files</th><th scope="col">Result</th><th scope="col">L3 reported</th><th scope="col">Size</th><th scope="col">Chunks</th><th scope="col">Backup</th><th scope="col">L3 check</th><th scope="col">Memory of L3</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table>
+    </div>
+    <p class="lab-note mb-0">Single runs, measured on this server. The files were read just before the check, so they mostly come from memory and not from the disk.</p>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/session.js" defer></script>
+<script src="/static/page.js" defer></script>
+<script src="/static/progress.js" defer></script>
+<script src="/static/stress.js" defer></script>
+{% endblock %}
