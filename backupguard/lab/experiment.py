@@ -8,6 +8,7 @@ from another thread.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -20,7 +21,7 @@ from typing import Any, BinaryIO
 
 from ..manifest import Manifest
 from ..status import TRUST_FAILURE, VERIFIED
-from ..storage import atomic_write_json
+from ..storage import atomic_write_json, long_path
 from . import baseline
 from . import verification_adapter as engine
 from .dataset_generator import (
@@ -33,6 +34,7 @@ from .dataset_generator import (
     space_needed,
 )
 from .fault_injector import FaultSpec, NotPossible, inject
+from .progress import StepProgress
 from .sandbox import LabError, Sandbox, require_space
 from .scoring import score
 
@@ -81,6 +83,8 @@ class Experiment:
         self.error: str | None = None
         self.events: list[Event] = []
         self.metrics: dict[str, float] = {}  # seconds per step
+        self.usage: dict[str, dict[str, Any]] = {}  # time, data, processor and memory per step
+        self.progress: StepProgress | None = None  # the current or last step
         self.dataset: dict[str, Any] | None = None
         self.backup_summary: dict[str, Any] | None = None
         self.fault: dict[str, Any] | None = None  # never given to a verifier
@@ -110,7 +114,15 @@ class Experiment:
         files = spec.files()
 
         def fill(source: Path) -> None:
-            generate(spec, source, self._cancel, progress)
+            watch = self._watch("generate", spec.total_size, len(files))
+
+            def count(done: int, total: int) -> None:
+                watch.set_bytes(done)
+                if progress:
+                    progress(done, total)
+
+            generate(spec, source, self._cancel, count)
+            watch.end()
 
         config = {"dataset": asdict(spec), "content": "synthetic random data"}
         self._make_dataset(space_needed(files), config, fill)
@@ -156,9 +168,10 @@ class Experiment:
             ]
             simulate = (fault["fault"], fault["key"]) if fault and fault["simulated"] else None
             l3 = engine.run_verify(
-                box, self._cancel, lambda line: self.log("INFO", line), simulate
+                box, self._cancel, lambda line: self.log("INFO", line), simulate,
+                self._watch_check("verify"),
             )
-            self._record_time("verify", l3.seconds)
+            self._record("verify", l3.seconds)
 
             # The check has ended: only now is its result compared with the fault.
             result = {
@@ -185,14 +198,19 @@ class Experiment:
 
     def _backup_and_check(self, backup_name: str, control_name: str) -> None:
         box = self._box()
-        backup = engine.run_backup(box, self._cancel, lambda line: self.log("INFO", line))
+        size, files = _measure(box.folder("source"))
+        watch = self._watch(backup_name, size, files)
+        backup = engine.run_backup(box, self._cancel, lambda line: self.log("INFO", line), watch)
         if backup.exit_code != 0:
             raise LabError(f"the backup ended with exit code {backup.exit_code}; see the log")
-        control = engine.run_verify(box, self._cancel, lambda line: self.log("INFO", line))
+        self._record(backup_name, backup.seconds)
         manifest = engine.read_manifest(box)
+        watch = self._watch(control_name, 2 * size, files)
+        control = engine.run_verify(
+            box, self._cancel, lambda line: self.log("INFO", line), progress=watch
+        )
         _require_clean(control, len(manifest.files))
-        self._record_time(backup_name, backup.seconds)
-        self._record_time(control_name, control.seconds)
+        self._record(control_name, control.seconds)
         self.manifest = manifest
         entries = manifest.files.values()
         self.backup_summary = {
@@ -223,7 +241,8 @@ class Experiment:
                 self.box.delete()
             self.box = self.error = self.dataset = self.backup_summary = None
             self.fault = self.result = self.manifest = None
-            self.events, self.metrics = [], {}
+            self.events, self.metrics, self.usage = [], {}, {}
+            self.progress = None
             self.state = State.IDLE
 
     def _make_dataset(
@@ -239,16 +258,30 @@ class Experiment:
             atomic_write_json(box.folder("records") / "config.json", config)
             started = time.perf_counter()
             fill(box.folder("source"))
-            self._record_time("generate", time.perf_counter() - started)
+            self._record("generate", time.perf_counter() - started)
 
     def _box(self) -> Sandbox:
         if self.box is None:
             raise InvalidAction("there is no dataset yet")
         return self.box
 
-    def _record_time(self, step: str, seconds: float) -> None:
+    def _watch(self, step: str, size: int, files: int) -> StepProgress:
+        self.progress = StepProgress(step, size, files)
+        return self.progress
+
+    def _watch_check(self, step: str) -> StepProgress:
+        # L3 reads every stored copy, and every original to compare it.
+        entries = self.manifest.files.values()
+        return self._watch(step, 2 * sum(e.size for e in entries), len(entries))
+
+    def _record(self, step: str, seconds: float) -> None:
         self.metrics[step] = seconds
-        atomic_write_json(self._box().folder("records") / "metrics.json", {"seconds": self.metrics})
+        if self.progress and self.progress.step == step:
+            self.usage[step] = {**self.progress.summary(), "seconds": seconds}
+        atomic_write_json(
+            self._box().folder("records") / "metrics.json",
+            {"seconds": self.metrics, "usage": self.usage},
+        )
 
     @contextmanager
     def _step(self, action: str) -> Iterator[None]:
@@ -277,12 +310,24 @@ class Experiment:
             raise
 
     def _stop(self, state: State, level: str, message: str) -> None:
+        if self.progress:
+            self.progress.end()
         try:
             self.log(level, message)
         except OSError:
             pass  # for example a full disk: the state below still changes
         with self._lock:
             self.error, self.state = message, state
+
+
+def _measure(folder: Path) -> tuple[int, int]:
+    """Return the size and number of the files in ``folder``."""
+    size = files = 0
+    for current, _, names in os.walk(long_path(folder)):
+        for name in names:
+            size += os.stat(os.path.join(current, name)).st_size
+            files += 1
+    return size, files
 
 
 def _manifest_trust(l3: engine.VerifyResult) -> str:

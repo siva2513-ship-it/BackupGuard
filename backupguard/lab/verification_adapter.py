@@ -1,6 +1,7 @@
 """Runs the real BackupGuard commands on a sandbox and reads what they wrote.
 
-The commands run in their own process, started in the sandbox folder, so their
+The commands run through ``worker.py``, which only watches them, in their own
+process. It starts in the sandbox folder, so their
 ``state/`` is the sandbox's. That process gets the sandbox's temporary key and
 no AWS settings. Nothing here decides a status: results come from the audit
 file that ``verify`` writes, or from its output if it stopped before that.
@@ -23,7 +24,9 @@ from typing import Any
 from ..manifest import KeyStore, Manifest, ManifestStore
 from ..status import ALL_STATUSES, INTERRUPTED
 from .dataset_generator import Cancelled
+from .progress import StepProgress
 from .sandbox import LabError, Sandbox
+from .worker import PREFIX
 
 DATASET = "lab"
 KEY_ID = "lab"
@@ -50,9 +53,15 @@ class VerifyResult:
     findings: list[dict[str, Any]]
 
 
-def run_backup(box: Sandbox, cancel: threading.Event, output: Output) -> CommandResult:
+def run_backup(
+    box: Sandbox,
+    cancel: threading.Event,
+    output: Output,
+    progress: StepProgress | None = None,
+) -> CommandResult:
     source, store = str(box.folder("source")), str(box.folder("store"))
-    return _run(box, ["backup", source, store, "--dataset", DATASET], cancel, output)
+    command = ["backup", source, store, "--dataset", DATASET]
+    return _run(box, command, cancel, output, progress=progress)
 
 
 def run_verify(
@@ -60,6 +69,7 @@ def run_verify(
     cancel: threading.Event,
     output: Output,
     simulate: tuple[str, str] | None = None,
+    progress: StepProgress | None = None,
 ) -> VerifyResult:
     """Run the full L3 check and return what it reported.
 
@@ -74,7 +84,7 @@ def run_verify(
         output(line)
 
     command = ["verify", DATASET, "--level", "L3", "--strict"]
-    result = _run(box, command, cancel, keep, simulate)
+    result = _run(box, command, cancel, keep, simulate, progress)
     code = result.exit_code
     new = set(audits.glob("*.json")) - before
     if len(new) > 1:
@@ -130,13 +140,14 @@ def _run(
     cancel: threading.Event,
     output: Output,
     simulate: tuple[str, str] | None = None,
+    progress: StepProgress | None = None,
 ) -> CommandResult:
     if cancel.is_set():
         raise Cancelled("cancelled")
-    module = ["backupguard.lab.worker", *simulate] if simulate else ["backupguard"]
+    options = ["--simulate", *simulate] if simulate else []
     started = time.perf_counter()
     process = subprocess.Popen(
-        [sys.executable, "-m", *module, *arguments],
+        [sys.executable, "-m", "backupguard.lab.worker", *options, *arguments],
         cwd=box.path,
         env=_environment(box),
         stdin=subprocess.DEVNULL,
@@ -149,7 +160,10 @@ def _run(
 
     def forward() -> None:
         for line in process.stdout:
-            output(line.rstrip())
+            if not line.startswith(PREFIX):
+                output(line.rstrip())
+            elif progress:
+                progress.report(json.loads(line[len(PREFIX):]))
 
     reader = threading.Thread(target=forward, daemon=True)
     reader.start()
@@ -157,10 +171,14 @@ def _run(
         while process.poll() is None:
             if cancel.wait(POLL_SECONDS):
                 raise Cancelled("cancelled")
+            if progress:
+                progress.sample(process.pid)
     finally:
         if process.poll() is None:
             process.kill()
         process.wait()
         reader.join(timeout=5)
         process.stdout.close()
+        if progress:
+            progress.end()
     return CommandResult(process.returncode, time.perf_counter() - started)

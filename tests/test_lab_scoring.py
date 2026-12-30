@@ -91,7 +91,8 @@ def test_the_record_is_not_available_to_l3(exp, monkeypatch):
     monkeypatch.setattr(engine.subprocess, "Popen", spy)
     exp.verify()
     ((command, env, cwd),) = calls
-    assert command[1:] == ["-m", "backupguard", "verify", "lab", "--level", "L3", "--strict"]
+    assert command[1:] == [
+        "-m", "backupguard.lab.worker", "verify", "lab", "--level", "L3", "--strict"]
     assert env == engine._environment(exp.box) and cwd == exp.box.path
 
 

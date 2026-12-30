@@ -91,8 +91,8 @@ def test_manifest_changed_afterwards_is_not_called_authentic(exp):
 def test_damage_found_by_the_clean_control_stops_the_experiment(exp, monkeypatch):
     real = engine.run_backup
 
-    def damage_after_backup(box, cancel, output):
-        result = real(box, cancel, output)
+    def damage_after_backup(box, *args):
+        result = real(box, *args)
         victim = next((box.folder("store") / "backups/lab/data").rglob("*.bin"))
         st = victim.stat()
         victim.write_bytes(b"\0" * st.st_size)
@@ -206,7 +206,8 @@ def test_records_are_written_and_kept_from_the_verifier(exp):
     config = json.loads((records / "config.json").read_text())
     assert config["experiment_id"] == exp.box.experiment_id and config["dataset"]["seed"] == 42
     assert "synthetic" in config["content"]
-    assert json.loads((records / "metrics.json").read_text())["seconds"] == exp.metrics
+    assert json.loads((records / "metrics.json").read_text()) == {
+        "seconds": exp.metrics, "usage": exp.usage}
     lines = (records / "events.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["message"] for line in lines] == [e.message for e in exp.events]
     assert not any(str(records) in value for value in engine._environment(exp.box).values())
