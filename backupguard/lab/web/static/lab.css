@@ -52,6 +52,27 @@ body { font-size: .925rem; }
 .finding { padding: .6rem 0; border-top: 1px solid var(--lab-line); }
 .finding:first-child { border-top: 0; padding-top: 0; }
 
+.map-area { position: relative; }
+#map { display: block; width: 100%; border-radius: .25rem; }
+#map.over { cursor: pointer; }
+#map:focus-visible { outline: 2px solid var(--lab-primary); outline-offset: 4px; }
+.map-tip { position: absolute; z-index: 5; width: 22rem; max-width: 100%; padding: .6rem .75rem; pointer-events: none; background: #1B2537; border: 1px solid #3A4A66; border-radius: .5rem; box-shadow: 0 .5rem 1.5rem #000A; }
+.map-legend { display: flex; flex-wrap: wrap; gap: .35rem 1.1rem; margin: .75rem 0 0; padding: 0; list-style: none; font-size: .8rem; }
+.map-chunk { margin-top: .75rem; padding: .75rem; background: var(--lab-bg); border: 1px solid var(--lab-line); border-radius: .5rem; }
+.mark { display: inline-grid; place-items: center; width: .85rem; height: .85rem; margin-right: .4rem; vertical-align: -.12rem; font: 700 .7rem/1 var(--bs-font-monospace); color: #fff; }
+.mark.pending { background: #64748B; } .mark.matched { background: var(--lab-healthy); }
+.mark.mismatch { background: var(--lab-corrupted); } .mark.mismatch::after { content: "×"; }
+.mark.unable { border: 2px solid var(--lab-warning); }
+.mark.injected { background: linear-gradient(45deg, var(--lab-line) 62%, #fff 62%); }
+
+.bits-line { display: flex; align-items: center; gap: .6rem; margin-bottom: .5rem; }
+.bits-name { width: 3.2rem; color: var(--lab-muted); font-size: .8rem; }
+.bits { display: flex; gap: .2rem; font: 500 1.05rem var(--bs-font-monospace); }
+.bits span { display: grid; place-items: center; width: 1.7rem; height: 2rem; color: var(--lab-muted); background: var(--lab-bg); border: 1px solid var(--lab-line); border-radius: .3rem; }
+.bits span:nth-child(5) { margin-left: .4rem; }
+.bits .changed { color: #fff; font-weight: 800; border: 2px solid #fff; }
+.bits.after .changed { background: #B91C1C; }
+
 .lab-log { height: 16rem; overflow-y: auto; padding: .6rem .75rem; background: var(--lab-bg); border: 1px solid var(--lab-line); border-radius: .5rem; }
 .lab-log div { white-space: pre-wrap; overflow-wrap: anywhere; }
 .lab-log time { color: var(--lab-muted); margin-right: .6rem; }

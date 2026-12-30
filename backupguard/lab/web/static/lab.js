@@ -117,6 +117,8 @@ function show(state) {
   showVerdicts(state.result);
   showTruth(state.fault);
   showFound(state.result);
+  chunkMap.update(state);
+  bitView.update(state);
   compare();
 }
 
@@ -170,7 +172,7 @@ function showTruth(fault) {
     ["First changed byte", first && `offset ${first.offset.toLocaleString("en")}`],
     ["Value", first && `0x${hex(first.original)} → 0x${hex(first.modified)} (bit ${first.bits.join(", ")})`],
     ["Size", fault.size_before === undefined ? null : `${fault.size_before ?? "none"} → ${fault.size_after ?? "none"}`],
-    ["Modified time", fault.time_unchanged ? "unchanged" : fault.modified_after || fault.modified_before ? "changed" : null],
+    ["Modified time", fault.time_unchanged ? "unchanged" : fault.modified_after && fault.modified_before ? "changed" : null],
     ["Seed", fault.seed],
   ]);
 }

@@ -100,6 +100,48 @@
     </section>
 
     <section class="lab-card mt-3">
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+        <h2 class="mb-0 me-auto">Chunk map</h2>
+        <div class="btn-group btn-group-sm" role="group" aria-label="Move around the map">
+          <button class="btn btn-outline-secondary" id="map-back" type="button" disabled>Back</button>
+          <button class="btn btn-outline-secondary" id="map-next" type="button" disabled>Next</button>
+          <button class="btn btn-outline-secondary" id="map-out" type="button" disabled>Zoom out</button>
+          <button class="btn btn-outline-secondary" id="map-in" type="button" disabled>Zoom in</button>
+          <button class="btn btn-outline-secondary" id="map-all" type="button" disabled>Show all</button>
+          <button class="btn btn-outline-secondary" id="map-damage" type="button" disabled>Go to damage</button>
+        </div>
+      </div>
+      <p class="lab-muted mb-0" id="map-empty">Create a backup to see its chunks.</p>
+      <div id="map-box" hidden>
+        <p class="lab-note mono mt-0" id="map-range"></p>
+        <div class="map-area" id="map-area">
+          <canvas id="map" tabindex="0" role="img" aria-label="Chunk map"></canvas>
+          <dl class="map-tip lab-facts" id="map-tip" hidden></dl>
+        </div>
+        <ul class="map-legend" id="map-legend"></ul>
+        <dl class="map-chunk lab-facts" id="map-chunk" aria-live="polite" hidden></dl>
+      </div>
+    </section>
+
+    <section class="lab-card mt-3" id="bits-box" hidden>
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+        <h2 class="mb-0 me-auto">The changed bits</h2>
+        <span class="lab-note my-0" id="bits-which"></span>
+        <span class="btn-group btn-group-sm" id="bits-steps" role="group" aria-label="Choose a changed byte" hidden>
+          <button class="btn btn-outline-secondary" id="bits-back" type="button">Back</button>
+          <button class="btn btn-outline-secondary" id="bits-next" type="button">Next</button>
+        </span>
+      </div>
+      <div class="row g-3">
+        <div class="col-md-6">
+          <div class="bits-line"><span class="bits-name">Before</span><span class="bits" id="bits-before" role="img"></span><span class="mono" id="bits-before-hex"></span></div>
+          <div class="bits-line"><span class="bits-name">After</span><span class="bits after" id="bits-after" role="img"></span><span class="mono" id="bits-after-hex"></span></div>
+        </div>
+        <div class="col-md-6"><dl class="lab-facts" id="bits-facts"></dl></div>
+      </div>
+    </section>
+
+    <section class="lab-card mt-3">
       <h2>Original, manifest and backup</h2>
       <p class="lab-muted mono text-break mb-2" id="compare-file">Create a backup to compare its files.</p>
       <div class="row g-3" id="compare" hidden>
@@ -139,5 +181,7 @@
 {% endblock %}
 {% block scripts %}
 <script src="/static/session.js" defer></script>
+<script src="/static/chunk_map.js" defer></script>
+<script src="/static/bit_view.js" defer></script>
 <script src="/static/lab.js" defer></script>
 {% endblock %}
