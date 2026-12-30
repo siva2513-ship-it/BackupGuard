@@ -45,10 +45,24 @@ purpose, and shows whether the real verifier notices.
 | 8 | Stress tests and benchmark | |
 | 9 | Regression run, polish, setup and demo guide | |
 
-## Open decision
+## Decisions
 
-`ARCHITECTURE.md` section 14 and `requirements.txt` name FastAPI; the Lab
-request names Flask. This matters from Sprint 4.
+- **FastAPI**, as in `ARCHITECTURE.md` section 14 (decided 2026-12-31).
+- **The web page will be hosted on AWS** (decided 2026-12-31), so it must be safe on a public address.
+
+## What hosting on AWS changes
+
+| Need | When |
+|---|---|
+| Code runs on Linux as well as Windows | Every sprint; must be tested on Linux before hosting |
+| Login, HTTPS, and protection for every action that changes something | Sprint 4 |
+| Each visitor has their own experiment, with limits on size, number and running time | Sprint 4 |
+| Smaller size limits on the server than on a laptop (settings, not code) | Sprint 4 |
+| No AWS keys or access to real backups on the Lab server | Every sprint |
+| Leftover experiments are deleted automatically | Sprint 4 |
+| Deployment guide with expected cost | Sprint 9 |
+
+Without a login setting the server will listen on this computer only.
 
 ## Sprint 1 results (2026-12-31, one run each on the development laptop)
 
