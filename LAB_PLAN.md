@@ -27,7 +27,7 @@ purpose, and shows whether the real verifier notices.
 | Gap | Handling |
 |---|---|
 | L3 has no progress callback | Count the bytes really read by wrapping the store in the Lab's own process. `verify.py` stays as it is |
-| The audit lists damaged chunks, not healthy ones | A chunk turns green only when the audit says its whole file is `VERIFIED` |
+| The audit lists damaged chunks, not healthy ones | L3 compares every chunk of a file it can read and lists each one that differs. A chunk is green only if L3 read its whole file and did not list it; otherwise it is orange |
 | Chunks average 1 MiB and the backup command has no setting for it | 10,000 chunks come from 10,000 small files |
 | Permission faults, killed checks and originals that change during a check depend on the computer or on timing | `worker.py` runs the unchanged L3 while the storage or the original misbehaves; labelled as simulated |
 
@@ -39,7 +39,7 @@ purpose, and shows whether the real verifier notices.
 | 2 | Fault injection, separate fault record, timestamp baselines | Done |
 | 3 | L3 results compared with the fault record | Done |
 | 4 | Web page and live controls | Done |
-| 5 | Chunk map and bit view | |
+| 5 | Chunk map and bit view | Done |
 | 6 | Live progress, CPU and memory | |
 | 7 | 30 edge cases | |
 | 8 | Stress tests and benchmark | |
@@ -182,6 +182,35 @@ so it needs an HTTPS proxy in front (Sprint 9).
 - After 10 wrong passwords in a minute, logging in is blocked for everyone for up to a minute.
 - Experiments live in the memory of one server process, so do not start several workers.
 
-Tests: 266 for the Lab, 482 existing ones, all passing. Not tested on Linux yet.
+Tests: 266 for the Lab, 482 existing ones, all passing. Tested on Linux in Sprint 5.
 
 Files: `web/` (`app.py`, `visitors.py`, `views.py`, `settings.py`, templates, static files) and `__main__.py`.
+
+## Sprint 5 results (2026-12-31)
+
+**Chunk map:** every chunk of the backup on one canvas, with zoom, keyboard
+control, and details for each chunk (byte range, recorded hash, present hash).
+
+| Colour and shape | Meaning |
+|---|---|
+| Grey, solid | Not checked yet |
+| Green, solid | L3 compared the hash and it matched |
+| Red, crossed | L3 reported a hash mismatch |
+| Orange, hollow | L3 could not compare it (file missing, unreadable, replaced by an older version, or check stopped) |
+| White corner | Damaged by the Lab; L3 is not told |
+
+- The shapes are there because the requested red, orange and green are hard to tell apart for some colour-blind viewers.
+- Up to about 6,600 chunks have a square each at desktop width. Above that, a square stands for several chunks and shows the worst of them.
+- 10,000 chunks redraw in about 1 ms, without adding page elements.
+- Not built: purple "sampled" (needs L2) and blue "processing" (Sprint 6).
+
+**Bit view:** the changed byte before and after, in binary and hexadecimal,
+beside the chunk and byte range L3 reported.
+
+**Linux:** all tests pass in a `python:3.11-slim` container as a normal user,
+without network, with 2 GB of memory. 13 tests of Windows-only behaviour are
+skipped there.
+
+Tests: 276 for the Lab, 482 existing ones, all passing on Windows.
+
+Files: `web/chunks.py`, `web/static/chunk_map.js`, `web/static/bit_view.js`; page, styles and `app.py` extended.
