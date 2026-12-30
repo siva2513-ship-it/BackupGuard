@@ -90,7 +90,7 @@ def score(
     else:
         outcome = MISSED
 
-    damaged = _damaged_chunks(fault, manifest)
+    damaged = damaged_chunks(fault, manifest)
     reported = None
     if damaged is not None:
         reported = sorted(
@@ -141,7 +141,7 @@ def _statuses(findings: list[dict[str, Any]]) -> list[str]:
     return sorted({f["status"] for f in findings})
 
 
-def _damaged_chunks(fault: dict[str, Any], manifest: Manifest) -> list[int] | None:
+def damaged_chunks(fault: dict[str, Any], manifest: Manifest) -> list[int] | None:
     """Return the chunks whose bytes changed or were cut off.
 
     None if the fault did not change bytes of a stored file, or only added

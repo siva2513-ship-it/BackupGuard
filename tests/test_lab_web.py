@@ -293,7 +293,7 @@ def test_visitors_cannot_see_each_other(serve):
 
 def test_api_needs_a_session(serve):
     nobody = Client(serve()[0])
-    for path in ("state", "events", "compare", "log"):
+    for path in ("state", "events", "compare", "log", "chunks", "chunks/0"):
         assert nobody.get(f"/api/{path}").status_code == 401
     assert nobody.post("/api/reset").status_code == 401
     assert nobody.get("/health").json() == {"ok": True}
@@ -433,6 +433,76 @@ def test_timestamp_checks_are_compared_with_the_truth(client, fault, outcomes):
     if fault:
         client.do("inject", {"fault": fault})
     assert [b["outcome"] for b in client.do("verify")["result"]["baselines"]] == outcomes
+
+
+# Chunk map
+
+
+def _states(client):
+    shown = client.get("/api/chunks").json()
+    states = [state for state, count in shown["runs"] for _ in range(count)]
+    assert len(states) == shown["total"]
+    return shown, states
+
+
+def test_chunk_map_follows_l3(client):
+    assert client.get("/api/chunks").status_code == 409  # no backup yet
+    _experiment(client)
+    shown, states = _states(client)
+    assert set(states) == {"pending"} and shown["injected"] == []
+    assert shown["files"] == 5  # the empty file has no chunks
+
+    client.do("inject", {"fault": "chunk_boundary", "file_number": 5, "position": 0})
+    shown, states = _states(client)
+    first = shown["injected"][0]
+    assert set(states) == {"pending"} and shown["injected"] == [first, first + 1]
+    before = client.get(f"/api/chunks/{first}").json()
+    assert before["state"] == "pending" and before["injected"] is True
+    assert before["actual_sha256"] is None and before["file_status"] is None
+
+    client.do("verify")
+    shown, states = _states(client)
+    assert [n for n, s in enumerate(states) if s == "mismatch"] == [first, first + 1]
+    assert states.count("matched") == len(states) - 2
+    for number, state in enumerate(states):
+        c = client.get(f"/api/chunks/{number}").json()
+        assert c["state"] == state
+        assert (c["actual_sha256"] == c["expected_sha256"]) == (state == "matched")
+        assert c["last_byte"] - c["first_byte"] + 1 == c["length"]
+    damaged = client.get(f"/api/chunks/{first}").json()
+    assert (damaged["file"], damaged["chunk"]) == ("part-00/synthetic-00005.bin", 0)
+    assert damaged["file_status"] == "CORRUPTED"
+
+
+@pytest.mark.parametrize("fault, unable, mismatch", [
+    # Chunks L3 did not compare are never shown as matched.
+    ("missing", "file", False), ("permission_denied", "file", False), ("stale", "file", False),
+    ("unreachable", "all", False), ("interrupted", "all", False),
+    ("truncate", None, True), ("append", None, False), (None, None, False),
+])
+def test_chunks_l3_could_not_compare(client, fault, unable, mismatch):
+    ready = _experiment(client)
+    big = ready["files"].index("part-00/synthetic-00005.bin")
+    if fault:
+        client.do("inject", {"fault": fault, "file_number": big})
+    client.do("verify")
+    shown, states = _states(client)
+    chunks = [client.get(f"/api/chunks/{n}").json() for n in range(shown["total"])]
+    of_file = [c["state"] for c in chunks if c["file"] == "part-00/synthetic-00005.bin"]
+    others = [c["state"] for c in chunks if c["file"] != "part-00/synthetic-00005.bin"]
+    assert set(others) == {"unable" if unable == "all" else "matched"}
+    if unable:
+        assert set(of_file) == {"unable"}
+    else:
+        assert set(of_file) == ({"matched", "mismatch"} if mismatch else {"matched"})
+
+
+def test_unknown_chunks_are_refused(client):
+    _experiment(client)
+    total = client.get("/api/chunks").json()["total"]
+    for number in (-1, total):
+        assert client.get(f"/api/chunks/{number}").status_code == 400
+    assert client.get("/api/chunks/x").status_code == 422
 
 
 def test_no_secret_reaches_the_page(serve):

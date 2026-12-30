@@ -38,6 +38,7 @@ from ..dataset_generator import DEFAULT_SEED, MIB, SINGLE_SIZES, DatasetSpec
 from ..experiment import InvalidAction
 from ..fault_injector import MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
 from ..sandbox import LabError, delete_abandoned
+from .chunks import chunk, chunk_map
 from .settings import Settings
 from .views import compare, file_name, hide_path, snapshot
 from .visitors import ServerBusy, Visitor, Visitors
@@ -331,6 +332,14 @@ def create_app(settings: Settings) -> FastAPI:
     @app.get("/api/compare")
     def compare_file(visitor: Reader, file_number: int | None = None) -> dict[str, Any]:
         return compare(visitor, file_number)
+
+    @app.get("/api/chunks")
+    def chunks(visitor: Reader) -> dict[str, Any]:
+        return chunk_map(visitor)
+
+    @app.get("/api/chunks/{number}")
+    def one_chunk(visitor: Reader, number: int) -> dict[str, Any]:
+        return chunk(visitor, number)
 
     @app.get("/api/log")
     def download_log(visitor: Reader) -> Response:
