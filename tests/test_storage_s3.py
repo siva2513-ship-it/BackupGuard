@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import random
+import threading
+import time
 from pathlib import Path
 
 import boto3
@@ -14,6 +17,7 @@ from botocore.exceptions import (
 from moto import mock_aws
 import pytest
 
+import backupguard.storage_s3 as s3_module
 from backupguard.storage import (
     InvalidObjectPath,
     SourceReadError,
@@ -453,3 +457,101 @@ def test_object_from_before_versioning_was_enabled(tmp_path: Path):
         client.create_bucket(Bucket="bucket-old")
         client.put_object(Bucket="bucket-old", Key="a.txt", Body=b"x")
         assert S3Store("bucket-old").head("a.txt").version_id == "null"
+
+
+# Large files are uploaded in parts
+
+
+@pytest.fixture
+def in_parts(filled: S3Store, monkeypatch, tmp_path: Path) -> Path:
+    """Make 5 MiB parts and return a file that needs four of them."""
+    monkeypatch.setattr(s3_module, "MULTIPART_BYTES", 6 * 1024**2)
+    monkeypatch.setattr(s3_module, "PART_BYTES", 5 * 1024**2)
+    path = tmp_path / "large.bin"
+    path.write_bytes(random.Random(1).randbytes(16 * 1024**2 + 7))
+    return path
+
+
+def _open_uploads(store: S3Store) -> list:
+    return store._s3.list_multipart_uploads(Bucket=store.bucket).get("Uploads", [])
+
+
+def test_large_file_is_uploaded_in_parts(filled: S3Store, in_parts: Path):
+    sent = []
+    filled.on_upload = sent.append
+    stored = filled.put("data/large.bin", in_parts)
+    assert sorted(sent) == [1024**2 + 7] + [5 * 1024**2] * 3
+    assert stored.size == in_parts.stat().st_size and stored.version_id
+    assert filled.get("data/large.bin") == in_parts.read_bytes()
+    assert not _open_uploads(filled)
+
+
+def test_parts_never_replace_an_object(filled: S3Store, in_parts: Path, monkeypatch):
+    """The object may be created while the parts are on their way."""
+    real_head = filled.head
+    monkeypatch.setattr(filled, "head", lambda path: None)
+    with pytest.raises(StoreError, match="already exists"):
+        filled.put("data/a.txt", in_parts)
+    assert filled.get("data/a.txt") == b"hello world"
+    assert real_head("data/a.txt").size == 11
+    assert not _open_uploads(filled)
+
+
+@pytest.mark.parametrize("error", [
+    ClientError({"Error": {"Code": "ExpiredToken"}}, "UploadPart"),
+    EndpointConnectionError(endpoint_url="x"),
+])
+def test_failed_part_leaves_nothing_behind(filled: S3Store, in_parts: Path, monkeypatch, error):
+    real = filled._s3.upload_part
+
+    def upload_part(**kwargs):
+        if kwargs["PartNumber"] == 3:
+            raise error
+        return real(**kwargs)
+
+    monkeypatch.setattr(filled._s3, "upload_part", upload_part)
+    with pytest.raises((StorePermissionDenied, StoreUnreachable)):
+        filled.put("data/large.bin", in_parts)
+    assert filled.head("data/large.bin") is None and not _open_uploads(filled)
+
+
+def test_upload_in_parts_can_be_stopped(filled: S3Store, in_parts: Path):
+    class Stop(BaseException):
+        pass
+
+    def stop(_sent: int) -> None:
+        raise Stop
+
+    filled.on_upload = stop
+    with pytest.raises(Stop):
+        filled.put("data/large.bin", in_parts)
+    assert filled.head("data/large.bin") is None and not _open_uploads(filled)
+
+
+def test_parts_in_memory_are_bounded(filled: S3Store, in_parts: Path, monkeypatch):
+    real, now, most, lock = filled._s3.upload_part, 0, 0, threading.Lock()
+
+    def upload_part(**kwargs):
+        nonlocal now, most
+        with lock:
+            now += 1
+            most = max(most, now)
+        time.sleep(0.05)
+        try:
+            return real(**kwargs)
+        finally:
+            with lock:
+                now -= 1
+
+    monkeypatch.setattr(filled._s3, "upload_part", upload_part)
+    filled.upload_threads = 2
+    filled.put("data/large.bin", in_parts)
+    assert most == 2
+
+
+def test_part_size_grows_with_the_file(filled: S3Store, in_parts: Path, monkeypatch):
+    monkeypatch.setattr(s3_module, "MAX_PARTS", 2)
+    sent = []
+    filled.on_upload = sent.append
+    filled.put("data/large.bin", in_parts)
+    assert len(sent) == 2 and sum(sent) == in_parts.stat().st_size
