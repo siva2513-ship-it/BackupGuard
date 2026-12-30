@@ -90,6 +90,9 @@ def test_silent_faults(exp, fault):
     chunks = engine.read_manifest(exp.box).files[BIG].chunks
     damaged = sorted({n for n, c in enumerate(chunks) for i in real
                       if c["offset"] <= i < c["offset"] + c["length"]})
+    assert len(damaged) == 2 if fault == "chunk_boundary" else damaged
+    if fault == "whole_chunk":
+        assert len(damaged) == 1 and len(real) == chunks[damaged[0]]["length"]
     assert finding["file"] == BIG and finding["chunk_id"] == ",".join(map(str, damaged))
 
 

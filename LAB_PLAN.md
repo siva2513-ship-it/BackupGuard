@@ -36,7 +36,7 @@ purpose, and shows whether the real verifier notices.
 | Sprint | Content | Status |
 |---|---|---|
 | 1 | Sandbox, dataset generation, real backup with a clean L3 control | Done |
-| 2 | Fault injection, separate fault record, timestamp baselines | |
+| 2 | Fault injection, separate fault record, timestamp baselines | Done |
 | 3 | L3 results compared with the fault record | |
 | 4 | Web page and live controls | |
 | 5 | Chunk map and bit view | |
@@ -78,3 +78,38 @@ Tests: 88 for the Lab, 482 existing ones, all passing.
 
 Files: `sandbox.py` (folders, path checks, clean-up), `dataset_generator.py`,
 `verification_adapter.py` (runs the real commands), `experiment.py` (states and log).
+
+## Sprint 2 results (2026-12-31)
+
+20 faults, 8 silent and 12 visible. Each was injected into a real backup and
+checked with the real L3 and both timestamp checks:
+
+| Fault | Timestamp only | Timestamp and size | L3 |
+|---|---|---|---|
+| 8 silent faults (flipped bits, changed bytes, whole chunk, chunk boundary, zeros) | missed | missed | `CORRUPTED` |
+| Truncated; bytes added | missed | found | `CONTENT_MISMATCH` |
+| Stored file deleted | found | found | `MISSING` |
+| Older version put back | missed | missed | `STALE` |
+| Original edited after the backup | found | found | `OUTDATED` |
+| New original never backed up | found | found | `UNPROTECTED` |
+| Original deleted | missed | missed | `SOURCE_DELETED` |
+| Unknown file in the store | missed | missed | `ORPHANED` |
+| Manifest edited; different signing key | missed | missed | `MANIFEST_INVALID` |
+| Older manifest put back | missed | missed | `MANIFEST_ROLLBACK` |
+| Store disconnected | could not check | could not check | `UNREACHABLE` |
+
+The timestamp checks miss silent faults **by definition**, because those faults
+keep the time and size (`ARCHITECTURE.md` section 17.3). This shows each fault
+once; detection rates come from the benchmark in Sprint 8.
+
+One bit flipped in a 1 GiB file: both timestamp checks found nothing; L3 named
+the damaged chunk in 2.6 s.
+
+Tests: 157 for the Lab, 482 existing ones, all passing.
+
+Files: `fault_injector.py`, `baseline.py`; `experiment.py` and `sandbox.py` extended.
+
+Left for Sprint 3, because they happen while L3 is running: permission denied,
+interrupted check, and an original that changes during the check. L3
+writes no audit file for a disconnected store, so that status must be read from
+the command's output.
