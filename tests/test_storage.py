@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -349,3 +350,42 @@ def test_short_write_is_rejected(filled: LocalDirStore, tmp_path: Path, monkeypa
     with pytest.raises(StoreError, match="incomplete write"):
         filled.put("data/new.txt", tmp_path / "source.txt")
     assert os.listdir(filled.root / "data") == ["file.txt"]
+
+
+def test_links_inside_the_store_are_never_followed(filled: LocalDirStore, tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("x")
+    link = filled.root / "data" / "link"
+    if os.name == "nt":  # symbolic links need extra rights on Windows
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    for operation in (
+        lambda: filled.put("data/link/new.txt", tmp_path / "source.txt"),
+        lambda: filled.head("data/link/secret.txt"),
+        lambda: filled.get("data/link/secret.txt"),
+        lambda: filled.get_range("data/link/secret.txt", 0, 1),
+        lambda: filled.list("data/"),
+        lambda: filled.list("data/link/"),
+    ):
+        with pytest.raises(StoreError, match="link inside the store"):
+            operation()
+    assert os.listdir(outside) == ["secret.txt"]
+
+
+def test_publishing_never_replaces_a_file_created_meanwhile(tmp_path: Path):
+    """os.rename replaces an existing file on Linux and macOS."""
+    from backupguard.storage import rename_without_replacing
+
+    staged, target = tmp_path / "staged", tmp_path / "target"
+    for portable in (True, False):
+        staged.write_bytes(b"loser")
+        target.write_bytes(b"winner")
+        with pytest.raises(FileExistsError):
+            rename_without_replacing(staged, target, portable=portable)
+        assert target.read_bytes() == b"winner"
+        target.unlink()
+        rename_without_replacing(staged, target, portable=portable)
+        assert target.read_bytes() == b"loser" and not staged.exists()
+        target.unlink()

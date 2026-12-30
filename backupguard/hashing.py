@@ -167,14 +167,14 @@ def _boundaries_cover_file(
     return last_offset + last_length == size
 
 
-def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
+def stat_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
     """Return the metadata used to detect that a file changed."""
     return (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev, st.st_ctime_ns)
 
 
 def _raise_if_changed(path: Path, before: os.stat_result) -> None:
     """Raise :class:`UnstableFileError` if ``path`` changed since ``before``."""
-    if _stat_signature(path.stat()) != _stat_signature(before):
+    if stat_signature(path.stat()) != stat_signature(before):
         raise UnstableFileError(f"File changed during fingerprinting: {path}")
 
 

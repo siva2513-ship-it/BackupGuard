@@ -22,6 +22,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument("source", help="Source folder path")
     p_backup.add_argument("store", help="Store: local directory or s3://bucket/prefix")
     p_backup.add_argument("--dataset", help="Dataset id (default: derived from source)")
+    p_backup.add_argument(
+        "--force-file",
+        metavar="PATH",
+        help="Copy one unchanged file again, after checking it against its recorded hash",
+    )
 
     p_verify = sub.add_parser("verify", help="Run a verification level")
     p_verify.add_argument("dataset", help="Dataset id")

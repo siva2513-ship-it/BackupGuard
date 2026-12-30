@@ -1111,6 +1111,12 @@ class ManifestStore:
         verify_chain(chain, self.keystore, self.dataset_id)
         return chain
 
+    def read_chain(self) -> list[Manifest]:
+        """Read and verify every manifest in the folder, oldest first."""
+        if not self.manifest_dir.is_dir():
+            return []
+        return self._load_chain(max(self._versions(), default=0))
+
     def read_pointer(self) -> dict[str, Any]:
         """Read and verify the authenticated pointer.
 

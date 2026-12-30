@@ -6,14 +6,17 @@ Snapshot of what is implemented as of this commit.
 
 | MVP Block | Status | Files |
 |-----------|--------|-------|
-| Hour 1: Repo, layout, CLI skeleton | Partial: `.env` config and key loading not built | `backupguard/__init__.py`, `__main__.py`, `cli.py` |
-| Hours 2–3: Storage interface (`LocalDirStore`) | Partial: file scanner not built | `backupguard/storage.py` |
+| Hour 1: Repo, layout, config, CLI skeleton | Done | `backupguard/__init__.py`, `__main__.py`, `cli.py`, `config.py` |
+| Hours 2-3: Storage interface (`LocalDirStore`) | Done | `backupguard/storage.py` |
 | Hour 4: SHA-256 + FastCDC chunking | Done | `backupguard/hashing.py` |
 | Hours 5–6: Manifest, HMAC signing, pointer | Done | `backupguard/manifest.py` |
+| Hours 7–8: Backup command | Done (local store) | `backupguard/backup.py` |
+| Hour 9: `S3Store` | Partial: store done, `backup` not connected to it | `backupguard/storage_s3.py` |
 
 ### `backupguard/storage.py`
 - Abstract `Store` interface (put, head, list, get, get_range, info)
 - `LocalDirStore` with marker file (`.backupguard-store.json`), random store ID
+- Links and junctions inside the store are refused
 - Atomic writes: temp file → fsync → size check → os.rename
 - Version ID from `mtime_ns`; never overwrites existing objects
 - `UNREACHABLE` when the marker is missing, invalid, or belongs to another store; every operation checks it
@@ -21,6 +24,13 @@ Snapshot of what is implemented as of this commit.
 - Object paths that leave the store, are not canonical `a/b/c`, or that Windows cannot store are rejected
 - Paths longer than 260 characters work on Windows, for store, source and manifest files
 - Names starting with `.backupguard-tmp-` are refused, because `list()` skips them
+
+### `backupguard/storage_s3.py`
+- `S3Store`: same interface and path rules as `LocalDirStore`; the bucket must have versioning enabled
+- Uploads are streamed with a SHA-256 checksum and `IfNoneMatch="*"`, so S3 refuses to overwrite; at most 5 GiB per file
+- Timeouts and missing buckets are `UNREACHABLE`; refused or missing credentials are `PERMISSION_DENIED`
+- Credentials come from the standard AWS locations (`~/.aws/credentials`), never from the project
+- Checked by hand on a real versioned bucket on 2026-12-30: upload, full, partial and by-version reads, listing, and refused overwrite; the IAM policy blocked deletes and unconditional uploads
 
 ### `backupguard/hashing.py` (FR-02 — complete)
 - `sha256_file()` — streamed in 1 MiB blocks, never loads whole file
@@ -60,6 +70,21 @@ Snapshot of what is implemented as of this commit.
   `ManifestForeignDataset`, `ManifestRollback`, `ManifestMissingPointer`,
   `ManifestChainError`, `ManifestApprovalError`
 
+### `backupguard/backup.py` (FR-04, local stores)
+- Checks the store's manifests against `state/manifests/` before copying; damage or rollback exits with code 3
+- Version number is above every manifest and data folder, so interrupted numbers are never reused
+- Unchanged files (same size and time, copy still present) are not read or copied again
+- Files are staged, hashed, stored and read back in 1 MiB blocks
+- A locked, changing or unreadable file is reported and keeps its earlier entry; the rest are backed up (exit code 1)
+- A file whose content changed while its size and time did not is reported, not copied
+- `--force-file` copies one file again after checking it against its recorded hash
+- Links and junctions are skipped; a store or `state/` inside the source is refused
+- `state/datasets/` records each dataset's source and store; a different source or store is refused
+- One backup per dataset at a time (`state/locks/`)
+- An old or missing store pointer is `MANIFEST_ROLLBACK`; files removed from the source are reported as `SOURCE_DELETED`
+- The signing key comes from the environment or `.env` (`config.py`)
+- Run it from the same folder each time: `state/` and `.env` are looked up there
+
 ### `backupguard/status.py`
 - Shared status model (SRS.md section 2.6): `VERIFIED`, `METADATA_OK`, `SAMPLE_PASSED`, `CORRUPTED`, `MISSING`, `STALE`, `UNPROTECTED`, `OUTDATED`, `UNREACHABLE`, etc.
 - `Finding` dataclass with status helpers (`is_healthy`, `is_damaged`, `is_could_not_check`, etc.)
@@ -72,8 +97,10 @@ Snapshot of what is implemented as of this commit.
 | `tests/test_hashing.py` | 83 | Passing |
 | `tests/test_manifest.py` | 113 | Passing |
 | `tests/test_status.py` | 21 | Passing |
-| `tests/test_storage.py` | 65 | Passing |
-| **Total** | **286** | **All passing** |
+| `tests/test_storage.py` | 67 | Passing |
+| `tests/test_backup.py` | 71 | Passing |
+| `tests/test_storage_s3.py` | 44 | Passing (`moto`) |
+| **Total** | **403** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 
@@ -160,9 +187,9 @@ FastCDC on seeded random data (`python benchmark_chunking.py --seed 42`), one fi
 
 ## Not yet implemented
 
-- File scanner, dataset registration, and loading the signing key from `.env` (hours 1–3)
-- Backup command with staged copies and commit check (hours 7–8)
-- `S3Store` (hour 9)
+- `register` command: `backup` takes the source and store paths each time
+- Warning when the store is on the same drive as the source
+- Backing up to S3 (hour 9): `backup` does not use `S3Store` yet, and manifests are only written to local folders. The full real-S3 smoke test (backup, L1, L2, L3, restore) is still to do
 - L1 classifier (hour 10)
 - L3 deep verify, restore test, cold restore (hour 11)
 - L2 rotating audit and escalation (hour 12)
@@ -177,4 +204,4 @@ FastCDC on seeded random data (`python benchmark_chunking.py --seed 42`), one fi
 
 ## Next step
 
-Hours 7–8: `backupguard/backup.py` — backup command with staged copies, versioned keys, commit check, and `--force-file`. Sign manifest, upload it, update pointer.
+Hour 11: L3 deep verify and restore on a local store, then fault injection and the timestamp baseline.

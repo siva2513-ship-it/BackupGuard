@@ -88,6 +88,32 @@ def long_path(path: Path) -> Path:
     return Path("\\\\?\\" + full)
 
 
+def is_link(st: os.stat_result) -> bool:
+    """True if an ``lstat`` result describes a symbolic link or Windows junction."""
+    tag = getattr(st, "st_reparse_tag", 0)
+    return stat.S_ISLNK(st.st_mode) or tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+
+
+def rename_without_replacing(
+    staged: Path | str, target: Path, portable: bool = os.name != "nt"
+) -> None:
+    """Move ``staged`` to ``target``, raising FileExistsError if it exists.
+
+    ``os.rename`` does this on Windows but replaces ``target`` elsewhere. The
+    portable way first claims the name with an exclusive create, which also
+    works on drives without hard links.
+    """
+    if not portable:
+        os.rename(staged, target)
+        return
+    os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    try:
+        os.replace(staged, target)
+    except BaseException:
+        os.unlink(target)  # the empty file created above
+        raise
+
+
 @dataclass(frozen=True)
 class StoreObject:
     """A single object in a store."""
@@ -310,6 +336,22 @@ class LocalDirStore(Store):
             raise InvalidObjectPath(f"reserved object path: {relative_path!r}")
         return self._base / path
 
+    def _reject_links(self, target: Path) -> None:
+        """Raise if any part of ``target`` below the root is a link.
+
+        A link could send reads and writes outside the store.
+        """
+        current = self._base
+        for part in target.relative_to(self._base).parts:
+            current = current / part
+            try:
+                st = current.lstat()
+            except FileNotFoundError:
+                return
+            if is_link(st):
+                name = current.relative_to(self._base).as_posix()
+                raise StoreError(f"link inside the store: {name}")
+
     @staticmethod
     def _require_file(target: Path, relative_path: str) -> None:
         if target.is_dir():  # opening one is a PermissionError on Windows
@@ -336,6 +378,7 @@ class LocalDirStore(Store):
             # list() skips these names, so the object would look missing.
             raise InvalidObjectPath(f"reserved object path: {relative_path!r}")
         with self._access(relative_path):
+            self._reject_links(target)
             if target.exists():
                 raise StoreError(f"object already exists: {relative_path}")
             try:
@@ -370,9 +413,8 @@ class LocalDirStore(Store):
                             f"expected {written} bytes, stored {stored}"
                         )
                     try:
-                        # Unlike os.replace, refuses an existing target on
-                        # Windows, even one created since the check above.
-                        os.rename(tmp_name, target)
+                        # The target may have been created since the check above.
+                        rename_without_replacing(tmp_name, target)
                     except FileExistsError as exc:
                         raise StoreError(f"object already exists: {relative_path}") from exc
                 except BaseException:
@@ -387,6 +429,7 @@ class LocalDirStore(Store):
         target = self._object_path(relative_path)
         try:
             with self._access(relative_path):
+                self._reject_links(target)
                 st = target.stat()
         except ObjectNotFound:
             return None
@@ -402,8 +445,11 @@ class LocalDirStore(Store):
             raise exc  # os.walk hides unreadable folders by default
 
         with self._access(prefix or str(self.root)):
+            self._reject_links(base)
             if base.is_dir():
-                for dirpath, _, names in os.walk(base, onerror=fail):
+                for dirpath, folders, names in os.walk(base, onerror=fail):
+                    for name in folders:
+                        self._reject_links(Path(dirpath, name))
                     for name in names:
                         path = Path(dirpath, name)
                         rel = path.relative_to(self._base).as_posix()
@@ -413,7 +459,9 @@ class LocalDirStore(Store):
                             or not rel.startswith(prefix)
                         ):
                             continue
-                        st = path.stat()
+                        st = path.lstat()
+                        if is_link(st):
+                            raise StoreError(f"link inside the store: {rel}")
                         if stat.S_ISREG(st.st_mode):
                             objects.append(self._to_object(rel, st))
             self._require_reachable()  # not a partial list if unplugged mid-scan
@@ -424,6 +472,7 @@ class LocalDirStore(Store):
             raise ValueError(f"invalid range: offset={offset}, length={length}")
         target = self._object_path(relative_path)
         with self._access(relative_path):
+            self._reject_links(target)
             self._require_file(target, relative_path)
             with open(target, "rb") as fh:
                 fh.seek(offset)
@@ -432,5 +481,6 @@ class LocalDirStore(Store):
     def get(self, relative_path: str) -> bytes:
         target = self._object_path(relative_path)
         with self._access(relative_path):
+            self._reject_links(target)
             self._require_file(target, relative_path)
             return target.read_bytes()
