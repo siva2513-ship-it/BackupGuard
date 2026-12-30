@@ -42,7 +42,7 @@ purpose, and shows whether the real verifier notices.
 | 5 | Chunk map and bit view | Done |
 | 6 | Live progress, CPU and memory | Done |
 | 7 | 30 edge cases | Done |
-| 8 | Stress tests and benchmark | |
+| 8 | Stress tests and benchmark | Done |
 | 9 | Regression run, polish, setup and demo guide | |
 
 ## Decisions
@@ -294,3 +294,56 @@ pass too, except 13 tests of Windows-only behaviour, which are skipped.
 
 Files: `edge_cases.py`, `web/templates/edge_cases.html`, `web/static/edge_cases.js`;
 fault injector, scoring, visitors, views and `app.py` extended.
+
+## Sprint 8 results (2026-12-31)
+
+### Stress tests
+
+One run each on the development laptop, one after another. In every run one bit
+was flipped in one file, and L3 reported `CORRUPTED` with the right chunk and no
+false alarm.
+
+| Workload | Data | Chunks | Backup | L3 check | Highest memory of L3 |
+|---|---|---|---|---|---|
+| 100 files of 1 MiB | 100 MiB | 168 | 1.8 s | 1.0 s | 38 MiB |
+| 1,000 files of 1 MiB | 1,000 MiB | 1,638 | 15.9 s | 7.5 s | 49 MiB |
+| One file of 4 GiB | 4,096 MiB | 4,115 | 34.0 s | 14.4 s | 44 MiB |
+| 10,000 files of 4 KiB | 39 MiB | 10,000 | 84.4 s | 39.2 s | 103 MiB |
+| 140 files, 0 bytes to 10 MiB | 322 MiB | 411 | 4.2 s | 1.9 s | 40 MiB |
+| 10,000 chunks of 100 KiB | 977 MiB | 10,000 | 89.5 s | 41.2 s | 102 MiB |
+
+- The memory of L3 follows the number of files, not the amount of data.
+- The backup of the 4 GiB file showed 3.1 GiB of memory. That is the file mapped by FastCDC, as explained in Sprint 6; the system can take it back.
+- The files were read just before the check, so they mostly came from memory. Reading from a cold disk will be slower.
+- Custom workloads keep to the limits of the server, and the disk space is checked first.
+- These tests write up to 13 GB, so `pytest` skips them unless `LAB_HEAVY_TESTS=1` is set.
+
+### Benchmark
+
+100 trials, seed 42, all fault classes F1 to F10 (6 or 7 times each), 34 healthy
+backups, commit `cff72e66e100`, 174 seconds:
+
+| | Timestamp only | Timestamp and size | L3 |
+|---|---|---|---|
+| Damaged backups found | 19 of 66 (28.8%) | 33 of 66 (50.0%) | 66 of 66 (100%) |
+| 95% interval of the detection rate | 19.3% to 40.6% | 38.3% to 61.7% | 94.5% to 100% |
+| False alarms on healthy backups | 0 of 34 | 0 of 34 | 0 of 34 |
+| F1 score | 0.447 | 0.667 | 1.000 |
+| Exact status named | does not name it | does not name it | 100 of 100 |
+| Median time, 6 small files | 2.6 ms | 2.4 ms | 495 ms |
+| 95th percentile of time | 3.8 ms | 3.7 ms | 563 ms |
+
+- "100%" means all of these 66, not every possible damage; the interval says so.
+- The rates depend on the mix of damage. With silent damage only, both timestamp checks find nothing, by design.
+- L3 is far slower, because it reads everything. Its time includes starting Python; the timestamp checks run inside the server, so their memory is not measured.
+- A check without an answer is counted as inconclusive, never as healthy. A trial that breaks is listed and is in no figure. A figure that would divide by zero is "undefined".
+- F11 (restore), L1, L2 and the sampling chart are not there, because those features are not built.
+- The JSON and CSV files contain every trial, the seed, the commit, and the versions of Python, the system and the packages, but no name of the computer or its user.
+
+Tests: 360 for the Lab, 482 existing ones, all passing on Windows, and 6 heavy
+ones that are skipped by default (all passed once here). On Linux all pass too,
+except 13 tests of Windows-only behaviour, which are skipped.
+
+Files: `job.py`, `stress.py`, `benchmark.py`, `metrics.py`, the pages
+`stress.html` and `benchmark.html` with their scripts; edge cases, visitors, views
+and `app.py` extended.
