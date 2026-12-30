@@ -30,7 +30,7 @@ from filelock import FileLock
 
 from .hashing import Fingerprint
 from .status import MANIFEST_INVALID, MANIFEST_ROLLBACK, NOT_VERIFIED
-from .storage import atomic_write_json, retry_if_in_use
+from .storage import atomic_write_json, long_path, retry_if_in_use
 
 
 MANIFEST_SCHEMA_VERSION = 1
@@ -38,6 +38,8 @@ MIN_HMAC_KEY_BYTES = 32
 POINTER_FILE = "latest.json"
 LOCK_FILE = ".manifest.lock"
 DATASET_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")  # DR-08
+MANIFEST_FILE_PATTERN = re.compile(r"v([0-9]{6,})\.json")
+REPLICA_FIELDS = {"store", "key", "version_id", "size"}
 
 
 class ManifestError(Exception):
@@ -111,7 +113,8 @@ class ManifestEntry:
     chunking_version: str | None = None
     fallback_reason: str | None = None
     chunks: list[dict[str, Any]] = field(default_factory=list)
-    replicas: list[str] = field(default_factory=list)
+    # Where each copy is stored: {"store", "key", "version_id", "size"}.
+    replicas: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -217,8 +220,14 @@ class KeyStore:
         self._keys: dict[str, str] = {}
 
     def add_key(self, key_id: str, key_b64: str) -> None:
-        """Register a key, validating its encoding and length."""
-        decode_key(key_b64)  # raises ManifestInvalidKey if bad
+        """Register a key, validating its encoding and length.
+
+        A key id always means the same key: replacing it would make every
+        manifest signed with the old key look tampered. Rotate with a new id.
+        """
+        key = decode_key(key_b64)  # raises ManifestInvalidKey if bad
+        if key_id in self._keys and decode_key(self._keys[key_id]) != key:
+            raise ManifestInvalidKey(f"Key id {key_id!r} already has a different key")
         self._keys[key_id] = key_b64
 
     def get_key(self, key_id: str) -> str:
@@ -398,6 +407,33 @@ def _validate_signature_fields(data: dict[str, Any]) -> None:
             raise ManifestInvalid(f"{name} must be a non-empty string")
 
 
+def _validate_replicas(replicas: Any, file_size: int) -> None:
+    """Validate the stored copies of one file: at most one per store."""
+    if not isinstance(replicas, list):
+        raise ManifestInvalid(f"replicas must be a list, got {replicas!r}")
+    stores: set[str] = set()
+    for replica in replicas:
+        if not isinstance(replica, dict) or set(replica) != REPLICA_FIELDS:
+            raise ManifestInvalid(
+                f"replica must have exactly the fields {sorted(REPLICA_FIELDS)}, "
+                f"got {replica!r}"
+            )
+        for name in ("store", "key", "version_id"):
+            if not isinstance(replica[name], str) or not replica[name]:
+                raise ManifestInvalid(
+                    f"replica {name} must be a non-empty string, got {replica[name]!r}"
+                )
+        if _normalize_entry_path(replica["key"]) != replica["key"]:
+            raise ManifestInvalid(f"replica key is not canonical: {replica['key']!r}")
+        if _validate_size(replica["size"]) != file_size:
+            raise ManifestInvalid(
+                f"replica size {replica['size']} does not match file size {file_size}"
+            )
+        if replica["store"] in stores:
+            raise ManifestInvalid(f"duplicate replica store: {replica['store']!r}")
+        stores.add(replica["store"])
+
+
 def _validate_entry_schema(data: Any) -> None:
     if not isinstance(data, dict):
         raise ManifestInvalid(f"Manifest entry must be an object, got {data!r}")
@@ -416,9 +452,7 @@ def _validate_entry_schema(data: Any) -> None:
     _validate_sha256(data["sha256"])
     for name in ("chunking_version", "fallback_reason"):
         _validate_optional_str(data.get(name), name)
-    replicas = data.get("replicas", [])
-    if not isinstance(replicas, list) or not all(isinstance(r, str) for r in replicas):
-        raise ManifestInvalid(f"replicas must be a list of strings, got {replicas!r}")
+    _validate_replicas(data.get("replicas", []), data["size"])
 
     algorithm = data["chunking_algorithm"]
     if not isinstance(algorithm, str) or algorithm not in VALID_CHUNKING_ALGORITHMS:
@@ -557,7 +591,7 @@ def build_manifest(
     hmac_key_id: str,
     fingerprints: dict[str, Fingerprint],
     keystore: KeyStore,
-    replicas: dict[str, list[str]] | None = None,
+    replicas: dict[str, list[dict[str, Any]]] | None = None,
 ) -> Manifest:
     """Build a signed manifest from FR-02 fingerprints.
 
@@ -566,9 +600,10 @@ def build_manifest(
     dataset_id:
         Logical dataset identifier.
     manifest_version:
-        Monotonically increasing version number for this dataset.
+        Increasing version number for this dataset. Numbers used by
+        interrupted runs are skipped, so there may be gaps.
     previous_manifest_hash:
-        SHA-256 of the previous manifest (None for the first manifest).
+        SHA-256 of the last committed manifest (None for the first one).
     hmac_key_id:
         Key id that identifies which key in ``keystore`` signed this manifest.
     fingerprints:
@@ -576,7 +611,8 @@ def build_manifest(
     keystore:
         Key store used to resolve the signing key by id.
     replicas:
-        Optional per-path list of replica store identifiers.
+        Optional per-path list of stored copies, each a dict with ``store``,
+        ``key``, ``version_id`` and ``size``.
     """
     # Resolve signing key directly from KeyStore - do not accept caller-supplied
     # key material that may not match the key id.
@@ -660,8 +696,8 @@ def verify_manifest(
     min_manifest_version:
         If given, reject manifests below this version (rollback protection).
     previous_manifest_hash:
-        If given, the manifest's ``previous_manifest_hash`` must equal this
-        value (chain continuity). Required for version > 1.
+        Hash of the last committed manifest, or None if there is none. The
+        manifest's ``previous_manifest_hash`` must equal it (chain continuity).
 
     Raises
     ------
@@ -703,21 +739,13 @@ def verify_manifest(
         )
 
     # Chain continuity: verify previous_manifest_hash against expected.
-    if manifest.manifest_version > 1:
-        if previous_manifest_hash is None:
-            raise ManifestChainError(
-                f"Manifest version {manifest.manifest_version} requires a "
-                "previous manifest hash but none was provided"
-            )
-        if manifest.previous_manifest_hash != previous_manifest_hash:
-            raise ManifestChainError(
-                f"Manifest previous_manifest_hash mismatch: "
-                f"expected {previous_manifest_hash}, got "
-                f"{manifest.previous_manifest_hash}"
-            )
-    elif manifest.previous_manifest_hash is not None:
+    # The first committed manifest may be above version 1 if earlier runs were
+    # interrupted, so the hash, not the number, says what comes before.
+    if manifest.previous_manifest_hash != previous_manifest_hash:
         raise ManifestChainError(
-            "First manifest must have previous_manifest_hash=None"
+            f"Manifest previous_manifest_hash mismatch: "
+            f"expected {previous_manifest_hash}, got "
+            f"{manifest.previous_manifest_hash}"
         )
 
 
@@ -731,8 +759,10 @@ def verify_chain(
     Parameters
     ----------
     manifests:
-        Manifests sorted by manifest_version ascending. Versions must be
-        sequential starting from 1 (no gaps or duplicates).
+        All committed manifests, sorted by manifest_version ascending.
+        Versions must increase but may skip numbers used by interrupted runs.
+        A deleted manifest is still detected, because the next one links to
+        its hash.
     keystore:
         Key store for signature verification.
     dataset_id:
@@ -745,13 +775,13 @@ def verify_chain(
     if not manifests:
         return
 
-    expected_version = 1
+    previous_version = 0
     previous_hash: str | None = None
     for manifest in manifests:
-        if manifest.manifest_version != expected_version:
+        if manifest.manifest_version <= previous_version:
             raise ManifestChainError(
-                f"Non-sequential manifest version: expected {expected_version}, "
-                f"got {manifest.manifest_version}"
+                f"Manifest versions must increase: {manifest.manifest_version} "
+                f"follows {previous_version}"
             )
         verify_manifest(
             manifest,
@@ -763,7 +793,7 @@ def verify_chain(
         for entry in manifest.files.values():
             _validate_chunk_coverage(entry.size, entry.chunks, entry.max_size)
         previous_hash = manifest_hash(manifest)
-        expected_version += 1
+        previous_version = manifest.manifest_version
 
 
 # ---------------------------------------------------------------------------
@@ -927,7 +957,7 @@ class ManifestStore:
         keystore: KeyStore,
         dataset_id: str,
     ) -> None:
-        self.manifest_dir = Path(manifest_dir)
+        self.manifest_dir = long_path(Path(manifest_dir))
         self.keystore = keystore
         self.dataset_id = dataset_id
         self._lock = FileLock(str(self.manifest_dir / LOCK_FILE))
@@ -979,9 +1009,16 @@ class ManifestStore:
             # unauthenticated pointer as missing.
             current = self._verified_pointer_version()
 
-            # Verify the complete chain up to the previous version, then the
-            # new manifest's signature, identity, and chain position.
-            chain = self._load_chain(version - 1)
+            # Filling a gap would break the link of the manifest after it.
+            newest = max(self._versions(), default=0)
+            if version < newest:
+                raise ManifestChainError(
+                    f"Manifest version {version} is below the newest version {newest}"
+                )
+
+            # Verify the complete existing chain, then the new manifest's
+            # signature, identity, and chain position.
+            chain = self._load_chain(newest)
             verify_manifest(
                 manifest,
                 self.keystore,
@@ -1049,14 +1086,28 @@ class ManifestStore:
         except ManifestMissingPointer:
             return None
 
+    def _versions(self) -> list[int]:
+        """Return the version numbers of the manifest files, ascending."""
+        versions = []
+        for path in self.manifest_dir.iterdir():
+            match = MANIFEST_FILE_PATTERN.fullmatch(path.name)
+            if match and path.name == _manifest_path(self.manifest_dir, int(match[1])).name:
+                versions.append(int(match[1]))
+        return sorted(versions)
+
     def _load_chain(self, version: int) -> list[Manifest]:
-        """Load and verify manifests 1 to ``version``; empty for version 0."""
+        """Load and verify every manifest up to ``version``."""
         chain: list[Manifest] = []
-        for v in range(1, version + 1):
+        for v in self._versions():
+            if v > version:
+                break
             path = _manifest_path(self.manifest_dir, v)
-            if not path.exists():
-                raise ManifestChainError(f"Manifest v{v} not found")
-            chain.append(Manifest.from_dict(_loads_strict(retry_if_in_use(path.read_bytes))))
+            manifest = Manifest.from_dict(_loads_strict(retry_if_in_use(path.read_bytes)))
+            if manifest.manifest_version != v:
+                raise ManifestChainError(
+                    f"{path.name} contains manifest version {manifest.manifest_version}"
+                )
+            chain.append(manifest)
         verify_chain(chain, self.keystore, self.dataset_id)
         return chain
 

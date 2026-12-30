@@ -22,6 +22,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .storage import long_path
+
 try:
     from fastcdc import fastcdc
 except ImportError:  # pragma: no cover - fallback only if fastcdc is absent
@@ -97,7 +99,7 @@ class Fingerprint:
 def sha256_file(path: Path) -> str:
     """Return the SHA-256 hex digest of ``path``, streamed in blocks."""
     digest = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open(long_path(path), "rb") as fh:
         while True:
             block = fh.read(BLOCK_SIZE)
             if not block:
@@ -206,9 +208,9 @@ def _validate_parameters(
 
 def chunk_file(
     path: Path,
-    min_size: int = 4 * 1024,
-    avg_size: int = 16 * 1024,
-    max_size: int = 64 * 1024,
+    min_size: int = 256 * 1024,
+    avg_size: int = 1024 * 1024,
+    max_size: int = 4 * 1024 * 1024,
     require_fastcdc: bool = False,
     use_fastcdc: bool = True,
 ) -> tuple[list[Chunk], str, str | None]:
@@ -263,6 +265,7 @@ def _chunk_and_hash(
     # Validate parameters before any file access.
     _validate_parameters(min_size, avg_size, max_size, use_fastcdc)
 
+    path = long_path(path)
     before = path.stat()
     size = before.st_size
 
@@ -377,9 +380,9 @@ def chunks_cover_file(chunks: list[Chunk], size: int) -> bool:
 
 def fingerprint_file(
     path: Path,
-    min_size: int = 4 * 1024,
-    avg_size: int = 16 * 1024,
-    max_size: int = 64 * 1024,
+    min_size: int = 256 * 1024,
+    avg_size: int = 1024 * 1024,
+    max_size: int = 4 * 1024 * 1024,
     require_fastcdc: bool = False,
     use_fastcdc: bool = True,
 ) -> Fingerprint:
@@ -406,10 +409,11 @@ def fingerprint_file(
     # Validate parameters before any file access or hashing.
     _validate_parameters(min_size, avg_size, max_size, use_fastcdc)
 
-    before = path.stat()
+    source = long_path(path)
+    before = source.stat()
 
     chunks, algorithm, fallback_reason, file_sha = _chunk_and_hash(
-        path,
+        source,
         min_size=min_size,
         avg_size=avg_size,
         max_size=max_size,
@@ -417,7 +421,7 @@ def fingerprint_file(
         use_fastcdc=use_fastcdc,
     )
 
-    _raise_if_changed(path, before)
+    _raise_if_changed(source, before)
 
     size = before.st_size
 

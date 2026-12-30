@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +24,7 @@ from backupguard.storage import (
     StoreError,
     StorePermissionDenied,
     StoreUnreachable,
+    long_path,
     retry_if_in_use,
 )
 
@@ -320,3 +322,30 @@ def test_real_permission_error_is_not_retried_forever(monkeypatch):
     with pytest.raises(PermissionError):
         retry_if_in_use(denied)
     assert 1 <= len(calls) < 20
+
+
+def test_put_reads_source_path_longer_than_260_characters(filled: LocalDirStore, tmp_path: Path):
+    source = tmp_path.joinpath(*["s" * 60] * 5, "file.txt")
+    long_path(source.parent).mkdir(parents=True)
+    long_path(source).write_bytes(b"deep")
+    filled.put("deep.txt", source)
+    assert filled.get("deep.txt") == b"deep"
+
+
+def test_put_rejects_names_that_list_would_hide(filled: LocalDirStore, tmp_path: Path):
+    with pytest.raises(InvalidObjectPath, match="reserved"):
+        filled.put(f"data/{TEMP_PREFIX}x", tmp_path / "source.txt")
+
+
+def test_short_write_is_rejected(filled: LocalDirStore, tmp_path: Path, monkeypatch):
+    real_stat = os.stat
+
+    def short_stat(path, *args, **kwargs):
+        if TEMP_PREFIX in str(path):
+            return SimpleNamespace(st_size=1)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", short_stat)
+    with pytest.raises(StoreError, match="incomplete write"):
+        filled.put("data/new.txt", tmp_path / "source.txt")
+    assert os.listdir(filled.root / "data") == ["file.txt"]

@@ -85,6 +85,16 @@ def _make_fingerprint(
     )
 
 
+def _replica(size: int, **changes) -> dict:
+    replica = {
+        "store": "local",
+        "key": "backups/ds-test/data/v000001/file.txt",
+        "version_id": "1000",
+        "size": size,
+    }
+    return {**replica, **changes}
+
+
 def _build_test_manifest(
     dataset_id: str = "ds-test",
     version: int = 1,
@@ -306,7 +316,7 @@ def test_fingerprint_from_manifest_entry(tmp_path: Path):
         mtime_ns=1234567890,
         sha256="deadbeef",
         chunks=[{"offset": 0, "length": 16, "sha256": "cafebabe"}],
-        replicas=["local"],
+        replicas=[_replica(16)],
         chunking_algorithm="FASTCDC",
         chunking_version="1.7.0",
         fallback_reason=None,
@@ -347,13 +357,19 @@ def test_chain_verification_broken(tmp_path: Path):
         verify_chain([m1, m2], ks, "ds-test")
 
 
-def test_chain_verification_non_sequential(tmp_path: Path):
-    ks = _keystore()
-    m1 = _build_test_manifest(version=1, prev_hash=None)
-    h1 = manifest_hash(m1)
-    m3 = _build_test_manifest(version=3, prev_hash=h1)
-    with pytest.raises(ManifestChainError):
-        verify_chain([m1, m3], ks, "ds-test")
+def test_chain_verification_allows_skipped_versions():
+    """Numbers used by interrupted runs are skipped, never reused (DR-01)."""
+    m1 = _build_test_manifest(version=1)
+    m3 = _build_test_manifest(version=3, prev_hash=manifest_hash(m1))
+    verify_chain([m1, m3], _keystore(), "ds-test")
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_chain_verification_rejects_non_increasing_versions(version: int):
+    first = _build_test_manifest(version=2)
+    second = _build_test_manifest(version=version, prev_hash=manifest_hash(first))
+    with pytest.raises(ManifestChainError, match="must increase"):
+        verify_chain([first, second], _keystore(), "ds-test")
 
 
 def test_first_manifest_with_previous_hash_rejected(tmp_path: Path):
@@ -851,7 +867,7 @@ MANIFEST_DAMAGE = {
     "key id not a string": lambda d: d.update(hmac_key_id=[]),
     "previous hash not a string": lambda d: d.update(previous_manifest_hash=5),
     "replicas not a list": lambda d: _entry(d).update(replicas=5),
-    "replica not a string": lambda d: _entry(d).update(replicas=[5]),
+    "replica not an object": lambda d: _entry(d).update(replicas=["local"]),
     "fallback reason not a string": lambda d: _entry(d).update(fallback_reason=5),
     "uppercase digest": lambda d: _entry(d).update(sha256=_entry(d)["sha256"].upper()),
 }
@@ -940,11 +956,11 @@ def test_file_older_than_1970_can_be_published(tmp_path: Path):
 def test_replicas_match_normalized_paths():
     fp = _make_fingerprint("b.txt", 5, b"hello")
     m = build_manifest(
-        "ds-test", 1, None, "k1", {"a\\b.txt": fp}, _keystore(), {"a/b.txt": ["s1"]}
+        "ds-test", 1, None, "k1", {"a\\b.txt": fp}, _keystore(), {"a/b.txt": [_replica(5)]}
     )
-    assert m.files["a/b.txt"].replicas == ["s1"]
+    assert m.files["a/b.txt"].replicas == [_replica(5)]
     with pytest.raises(ManifestInvalid, match="unknown files"):
-        build_manifest("ds-test", 1, None, "k1", {"b": fp}, _keystore(), {"c": ["s1"]})
+        build_manifest("ds-test", 1, None, "k1", {"b": fp}, _keystore(), {"c": [_replica(5)]})
 
 
 def test_write_pointer_rejects_key_not_matching_its_id(tmp_path: Path):
@@ -967,3 +983,105 @@ def test_publish_waits_for_a_reader_of_the_pointer(tmp_path: Path):
     finally:
         timer.join()
     assert store.latest_approved_version() == 2
+
+
+# ------------------------------------------------------------------
+# Skipped version numbers, replica records and publication checks
+# ------------------------------------------------------------------
+
+
+def test_publish_after_interrupted_versions(tmp_path: Path):
+    """AC-20: the backup after an interrupted run uses a higher version."""
+    store = ManifestStore(tmp_path, _keystore(), "ds-test")
+    m2 = _build_test_manifest(version=2)  # v1 was interrupted
+    store.publish(m2, "k1", approved=True)
+    m5 = _build_test_manifest(version=5, prev_hash=manifest_hash(m2))
+    store.publish(m5, "k1", approved=True)
+    assert store.read_latest_manifest() == m5
+    assert store.read_manifest(2) == m2
+    with pytest.raises(ManifestError, match="not found"):
+        store.read_manifest(3)
+
+
+def test_publish_cannot_fill_a_gap(tmp_path: Path):
+    store = _published(tmp_path)
+    h1 = manifest_hash(store.read_manifest(1))
+    m3 = _build_test_manifest(version=3, prev_hash=h1)
+    store.publish(m3, "k1")
+    with pytest.raises(ManifestChainError, match="below the newest"):
+        store.publish(_build_test_manifest(version=2, prev_hash=h1), "k1")
+    assert store.read_manifest(3) == m3
+
+
+def test_deleted_middle_manifest_is_not_mistaken_for_a_gap(tmp_path: Path):
+    store = _published(tmp_path, count=3)
+    (store.manifest_dir / "v000002.json").unlink()
+    with pytest.raises(ManifestChainError, match="mismatch"):
+        store.read_latest_manifest()
+
+
+def test_replica_details_survive_publication(tmp_path: Path):
+    fp = _make_fingerprint("file.txt", 11, b"hello world")
+    replicas = [_replica(11), _replica(11, store="s3-main", version_id="abc.123")]
+    m = build_manifest(
+        "ds-test", 1, None, "k1", {"file.txt": fp}, _keystore(), {"file.txt": replicas}
+    )
+    store = ManifestStore(tmp_path, _keystore(), "ds-test")
+    store.publish(m, "k1", approved=True)
+    assert store.read_latest_manifest().files["file.txt"].replicas == replicas
+
+
+@pytest.mark.parametrize(
+    "replicas",
+    [
+        ["local"],
+        [{"store": "local"}],
+        [_replica(11, note="x")],
+        [_replica(11, store="")],
+        [_replica(11, version_id=1000)],
+        [_replica(11, key="../file.txt")],
+        [_replica(11, key="a//b")],
+        [_replica("11")],
+        [_replica(10)],
+        [_replica(11), _replica(11)],
+    ],
+)
+def test_invalid_replicas_rejected(replicas: list):
+    fp = _make_fingerprint("file.txt", 11, b"hello world")
+    with pytest.raises(ManifestInvalid, match="replica|Path traversal|Invalid file size"):
+        build_manifest(
+            "ds-test", 1, None, "k1", {"file.txt": fp}, _keystore(), {"file.txt": replicas}
+        )
+
+
+def test_signed_pointer_with_wrong_manifest_hash_rejected(tmp_path: Path):
+    """The hash comparison itself must fail: the pointer's signature is valid."""
+    store = _published(tmp_path)
+    write_pointer(store.manifest_dir, 1, "ds-test", "0" * 64, KEY_B64, "k1", _keystore())
+    with pytest.raises(ManifestInvalid, match="hash mismatch"):
+        store.read_latest_manifest()
+
+
+def test_publish_rejects_bad_chunk_coverage(tmp_path: Path):
+    """A correctly signed manifest with a coverage gap is never written."""
+    fp = _make_fingerprint("file.txt", 12, b"hello world")  # chunk covers 11 of 12
+    m = build_manifest("ds-test", 1, None, "k1", {"file.txt": fp}, _keystore())
+    store = ManifestStore(tmp_path, _keystore(), "ds-test")
+    with pytest.raises(ManifestInvalid, match="Incomplete chunk coverage"):
+        store.publish(m, "k1", approved=True)
+    assert not (tmp_path / "v000001.json").exists()
+
+
+def test_key_id_cannot_be_given_a_different_key():
+    ks = _keystore()
+    ks.add_key("k1", KEY_B64)  # the same key again is harmless
+    with pytest.raises(ManifestInvalidKey, match="different key"):
+        ks.add_key("k1", KEY_B64_WRONG)
+    assert ks.get_key("k1") == KEY_B64
+
+
+def test_manifest_folder_longer_than_260_characters(tmp_path: Path):
+    store = ManifestStore(tmp_path.joinpath(*["d" * 60] * 5), _keystore(), "ds-test")
+    m = _build_test_manifest()
+    store.publish(m, "k1", approved=True)
+    assert store.read_latest_manifest() == m

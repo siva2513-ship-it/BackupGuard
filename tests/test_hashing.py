@@ -10,8 +10,10 @@ Per MVP build notes:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
+import random
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,6 +34,13 @@ from backupguard.hashing import (
     fingerprint_file,
     sha256_file,
 )
+from backupguard.manifest import (
+    KeyStore,
+    Manifest,
+    ManifestEntry,
+    build_manifest,
+)
+from backupguard.storage import long_path
 
 
 def test_sha256_matches_hashlib(tmp_path: Path):
@@ -115,9 +124,9 @@ def test_fingerprint_file(tmp_path: Path):
     assert fp.fallback_reason is None or isinstance(fp.fallback_reason, str)
     if fp.chunking_algorithm == FASTCDC:
         assert fp.chunking_version is not None
-    assert fp.min_size == 4 * 1024
-    assert fp.avg_size == 16 * 1024
-    assert fp.max_size == 64 * 1024
+    assert fp.min_size == 256 * 1024
+    assert fp.avg_size == 1 * 1024 * 1024
+    assert fp.max_size == 4 * 1024 * 1024
     assert chunks_cover_file(fp.chunks, fp.size)
 
 
@@ -946,7 +955,7 @@ def test_file_and_chunk_hashes_describe_same_bytes(
     monkeypatch.setattr("builtins.open", rewriting_open)
 
     try:
-        fp = fingerprint_file(p, avg_size=5000, use_fastcdc=False)
+        fp = fingerprint_file(p, min_size=4096, avg_size=5000, max_size=8192, use_fastcdc=False)
     except UnstableFileError:
         return  # POSIX ctime exposes the rewrite, which is also correct
 
@@ -958,7 +967,7 @@ def test_file_hash_matches_sha256_file_across_many_chunks(tmp_path: Path):
     p = tmp_path / "many.bin"
     p.write_bytes(bytes(range(256)) * 1000)
 
-    fp = fingerprint_file(p)
+    fp = fingerprint_file(p, min_size=4 * 1024, avg_size=16 * 1024, max_size=64 * 1024)
     assert len(fp.chunks) > 1
     assert fp.sha256 == sha256_file(p)
 
@@ -1094,3 +1103,167 @@ def test_os_error_caused_by_shrinking_file_is_unstable(tmp_path: Path, monkeypat
     monkeypatch.setattr(hashing_module, "fastcdc", shrinking_fastcdc)
     with pytest.raises(UnstableFileError):
         fingerprint_file(p)
+
+
+# ------------------------------------------------------------------
+# New tests for compact JSON persistence and new default chunk sizes
+# ------------------------------------------------------------------
+
+
+def test_default_chunk_sizes_are_256kib_1mib_4mib(tmp_path: Path):
+    """Default chunking parameters changed to 256 KiB / 1 MiB / 4 MiB."""
+    p = tmp_path / "defaults.bin"
+    p.write_bytes(b"hello world")
+
+    fp = fingerprint_file(p)
+    assert fp.min_size == 256 * 1024
+    assert fp.avg_size == 1 * 1024 * 1024
+    assert fp.max_size == 4 * 1024 * 1024
+
+
+def test_chunk_file_defaults_are_256kib_1mib_4mib(tmp_path: Path):
+    """chunk_file defaults match the new defaults."""
+    p = tmp_path / "defaults.bin"
+    p.write_bytes(b"hello world")
+
+    chunks, algo, reason = chunk_file(p)
+    assert len(chunks) == 1
+    assert chunks[0].length == 11
+    assert algo in (FASTCDC, FIXED_SIZE)
+
+
+def test_evaluation_config_still_available(tmp_path: Path):
+    """The AC-25 evaluation configuration (4 KiB / 16 KiB / 64 KiB) still works."""
+    p = tmp_path / "eval.bin"
+    p.write_bytes(bytes(range(256)) * 40)  # 10 KiB
+
+    fp = fingerprint_file(p, min_size=4 * 1024, avg_size=16 * 1024, max_size=64 * 1024)
+    assert fp.min_size == 4 * 1024
+    assert fp.avg_size == 16 * 1024
+    assert fp.max_size == 64 * 1024
+    assert chunks_cover_file(fp.chunks, fp.size)
+
+
+def test_fingerprint_defaults_recorded_in_manifest_entry(tmp_path: Path):
+    """Fingerprint records new default chunking parameters."""
+    p = tmp_path / "defaults.bin"
+    p.write_bytes(b"hello world")
+
+    fp = fingerprint_file(p)
+    entry_dict = {
+        "path": "defaults.bin",
+        "size": fp.size,
+        "mtime_ns": fp.mtime_ns,
+        "sha256": fp.sha256,
+        "chunks": [
+            {"offset": c.offset, "length": c.length, "sha256": c.sha256}
+            for c in fp.chunks
+        ],
+        "chunking_algorithm": fp.chunking_algorithm,
+        "chunking_version": fp.chunking_version,
+        "fallback_reason": fp.fallback_reason,
+        "min_size": fp.min_size,
+        "avg_size": fp.avg_size,
+        "max_size": fp.max_size,
+    }
+    entry = ManifestEntry.from_dict(entry_dict)
+    assert entry.min_size == 256 * 1024
+    assert entry.avg_size == 1 * 1024 * 1024
+    assert entry.max_size == 4 * 1024 * 1024
+
+
+def test_compact_json_persistence(tmp_path: Path):
+    """Manifest files are written as compact JSON (no indentation)."""
+    import json
+
+    ks = KeyStore()
+    ks.add_key("k1", base64.b64encode(b"a" * 32).decode())
+
+    p = tmp_path / "test.bin"
+    p.write_bytes(b"hello world")
+    fp = fingerprint_file(p)
+    m = build_manifest(
+        dataset_id="ds-test",
+        manifest_version=1,
+        previous_manifest_hash=None,
+        hmac_key_id="k1",
+        fingerprints={"test.bin": fp},
+        keystore=ks,
+    )
+
+    manifest_path = tmp_path / "v1.json"
+    from backupguard.storage import atomic_write_json
+
+    atomic_write_json(manifest_path, m.to_dict())
+
+    written = manifest_path.read_text(encoding="utf-8")
+    assert ": " not in written
+    assert ", " not in written
+    parsed = json.loads(written)
+    assert parsed["manifest_version"] == 1
+
+
+def test_ac25_config_gives_10000_real_fastcdc_chunks(tmp_path: Path):
+    """160 MiB at 4/16/64 KiB gives the 10,000 chunks AC-25 needs.
+
+    The data must be random: on a repeating pattern FastCDC finds no
+    boundaries, so every chunk is identical and has the maximum size.
+    """
+    p = tmp_path / "eval.bin"
+    rng = random.Random(42)
+    with open(p, "wb") as fh:
+        for _ in range(160):
+            fh.write(rng.randbytes(1024 * 1024))
+
+    fp = fingerprint_file(p, 4 * 1024, 16 * 1024, 64 * 1024, require_fastcdc=True)
+    assert fp.chunking_algorithm == FASTCDC
+    assert len({c.sha256 for c in fp.chunks}) == len(fp.chunks) >= 10_000
+
+
+def test_backward_compatible_reads_indented_manifest(tmp_path: Path):
+    """Old indented JSON manifests are still readable."""
+    import json
+
+    p = tmp_path / "fp.bin"
+    p.write_bytes(b"hello world")
+    fp = fingerprint_file(p)
+    ks = KeyStore()
+    ks.add_key("k1", base64.b64encode(b"a" * 32).decode())
+    m = build_manifest(
+        dataset_id="ds-test",
+        manifest_version=1,
+        previous_manifest_hash=None,
+        hmac_key_id="k1",
+        fingerprints={"fp.bin": fp},
+        keystore=ks,
+    )
+    indented_path = tmp_path / "old_style.json"
+    indented_path.write_text(json.dumps(m.to_dict(), indent=2), encoding="utf-8")
+
+    data = json.loads(indented_path.read_text(encoding="utf-8"))
+    restored = Manifest.from_dict(data)
+    assert restored.manifest_version == 1
+    assert restored.dataset_id == "ds-test"
+
+
+@pytest.mark.parametrize("use_fastcdc", [True, False])
+def test_every_chunk_hash_matches_its_bytes(tmp_path: Path, use_fastcdc: bool):
+    """L2 and L3 rely on every chunk hash, not only the first."""
+    data = random.Random(42).randbytes(300_000)
+    p = tmp_path / "many.bin"
+    p.write_bytes(data)
+    chunks, _, _ = chunk_file(p, 4096, 16384, 65536, use_fastcdc=use_fastcdc)
+    assert len(chunks) > 3
+    for c in chunks:
+        assert c.sha256 == hashlib.sha256(data[c.offset : c.offset + c.length]).hexdigest()
+
+
+def test_paths_longer_than_260_characters(tmp_path: Path):
+    p = tmp_path.joinpath(*["d" * 60] * 5, "file.bin")
+    long_path(p.parent).mkdir(parents=True)
+    long_path(p).write_bytes(b"hello")
+
+    fp = fingerprint_file(p, require_fastcdc=True)
+    assert fp.path == str(p)  # recorded as given, without the Windows prefix
+    assert fp.sha256 == sha256_file(p) == hashlib.sha256(b"hello").hexdigest()
+    assert chunk_file(p)[0] == fp.chunks

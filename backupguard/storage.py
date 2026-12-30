@@ -59,11 +59,12 @@ def retry_if_in_use(operation: Callable[[], _T]) -> _T:
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     """Write JSON atomically: temp file, fsync, os.replace."""
+    path = long_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=TEMP_PREFIX)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as tmp:
-            json.dump(data, tmp, indent=2)
+            json.dump(data, tmp, separators=(",", ":"))
             tmp.flush()
             os.fsync(tmp.fileno())
         retry_if_in_use(lambda: os.replace(tmp_name, path))
@@ -75,7 +76,7 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def _long_path(path: Path) -> Path:
+def long_path(path: Path) -> Path:
     """Return ``path`` in the form Windows accepts beyond 260 characters."""
     if os.name != "nt":
         return path
@@ -193,7 +194,7 @@ class LocalDirStore(Store):
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root)
         self.marker_path = self.root / MARKER_FILE
-        self._base = _long_path(self.root)  # used for all file access
+        self._base = long_path(self.root)  # used for all file access
         self._store_id: Optional[str] = None
 
     # ------------------------------------------------------------------ setup
@@ -331,11 +332,14 @@ class LocalDirStore(Store):
         caller must choose a new versioned path first.
         """
         target = self._object_path(relative_path)
+        if target.name.startswith(TEMP_PREFIX):
+            # list() skips these names, so the object would look missing.
+            raise InvalidObjectPath(f"reserved object path: {relative_path!r}")
         with self._access(relative_path):
             if target.exists():
                 raise StoreError(f"object already exists: {relative_path}")
             try:
-                src = open(local_file, "rb")
+                src = open(long_path(local_file), "rb")
             except OSError as exc:
                 raise SourceReadError(f"cannot read source {local_file}: {exc}") from exc
 
