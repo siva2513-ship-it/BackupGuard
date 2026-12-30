@@ -40,7 +40,7 @@ purpose, and shows whether the real verifier notices.
 | 3 | L3 results compared with the fault record | Done |
 | 4 | Web page and live controls | Done |
 | 5 | Chunk map and bit view | Done |
-| 6 | Live progress, CPU and memory | |
+| 6 | Live progress, CPU and memory | Done |
 | 7 | 30 edge cases | |
 | 8 | Stress tests and benchmark | |
 | 9 | Regression run, polish, setup and demo guide | |
@@ -202,7 +202,7 @@ control, and details for each chunk (byte range, recorded hash, present hash).
 - The shapes are there because the requested red, orange and green are hard to tell apart for some colour-blind viewers.
 - Up to about 6,600 chunks have a square each at desktop width. Above that, a square stands for several chunks and shows the worst of them.
 - 10,000 chunks redraw in about 1 ms, without adding page elements.
-- Not built: purple "sampled" (needs L2) and blue "processing" (Sprint 6).
+- Not built: purple "sampled" (needs L2). Blue "being read" came in Sprint 6.
 
 **Bit view:** the changed byte before and after, in binary and hexadecimal,
 beside the chunk and byte range L3 reported.
@@ -214,3 +214,44 @@ skipped there.
 Tests: 276 for the Lab, 482 existing ones, all passing on Windows.
 
 Files: `web/chunks.py`, `web/static/chunk_map.js`, `web/static/bit_view.js`; page, styles and `app.py` extended.
+
+## Sprint 6 results (2026-12-31)
+
+**How it is measured:** `worker.py` runs the unchanged `backupguard` command in
+its own process and wraps the store and the file reader to count the bytes that
+really pass through. It passes on L3's finding for each file as soon as L3 has
+made it. A test compares the audits of the plain and the watched command: they
+are the same. The system reports processor and memory use, through `psutil`.
+
+- The cost of counting: +0.5% for one 400 MiB file, +1.4% for 1,500 small files (medians, close to the noise).
+- The time left is an estimate. It appears only after 1 second of reading and 5% of the data.
+- What is not known is shown as "not known yet" or "not measured". Generating runs in the server itself, so its processor and memory use are not measured.
+- 100% processor means one core in full use.
+
+**Chunk map:** follows L3 during the check. A half-filled blue square means that
+L3 has read bytes of the chunk but has not judged its file yet. L3 judges whole
+files, so the chunks of one large file change colour together at the end.
+
+**Measured on the development laptop, one 1 GiB file, one bit flipped:**
+
+| Step | Time | Data | Average processor | Highest memory |
+|---|---|---|---|---|
+| Backup | 6.3 s | 1,024 MiB | 93% | 805 MiB |
+| Clean L3 control | 3.1 s | 2,048 MiB | 93% | 40 MiB |
+| L3 check | 3.3 s | 2,048 MiB | 94% | 40 MiB |
+
+These are single runs, not a benchmark (Sprint 8).
+
+**Memory during a backup:** the 805 MiB is almost all the file itself, mapped
+into memory while FastCDC splits it; about 22 MiB belongs to the process. The
+system can take the rest back: the same experiment also works on Linux in a
+container limited to 300 MB.
+
+**Fixed:** the server could for a moment send the state before a step ended
+together with the actions allowed after it (from Sprint 4, seen on Linux).
+
+Tests: 295 for the Lab, 482 existing ones, all passing on Windows. On Linux all
+pass too, except 13 tests of Windows-only behaviour, which are skipped.
+
+New dependency: `psutil`. Files: `progress.py`, `worker.py` (rewritten),
+`web/static/progress.js`; adapter, experiment, chunk map, page and `app.py` extended.
