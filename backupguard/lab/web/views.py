@@ -20,11 +20,12 @@ from ...storage import StoreError, long_path
 from ..cloud import hide_identity
 from ..edge_cases import CASES
 from ..experiment import Experiment, InvalidAction, State
-from ..fault_injector import NotPossible
+from ..cloud_store import READ_FAULT, STORED_FAULT
+from ..fault_injector import CLOUD_ONLY, FAULTS, FaultSpec, NotPossible, why_not
 from ..sandbox import LabError, SandboxError, require_space
 from ..scoring import baseline_outcome
 from ..stress import WORKLOADS
-from ..verification_adapter import LOCAL, Target
+from ..verification_adapter import LOCAL, S3, Target
 from .settings import Settings
 from .visitors import Visitor
 
@@ -48,6 +49,8 @@ def snapshot(visitor: Visitor) -> dict[str, Any]:
         "running_job": visitor.running_job,
         "experiment_id": box.experiment_id if box else None,
         "dataset": exp.dataset,
+        "replicas": [t.kind for t in exp.targets],
+        "bucket": next((t.location for t in exp.targets if t.kind == S3), None),
         "backup": {k: v for k, v in summary.items() if k != "sha256"} if summary else None,
         "files": sorted(manifest.files)[:MAX_FILES_LISTED] if manifest else [],
         "fault": _fault(exp.fault),
@@ -107,11 +110,24 @@ def stress(visitor: Visitor, settings: Settings) -> dict[str, Any]:
             "workloads": workloads or None}
 
 
+def faults(exp: Experiment) -> dict[str, Any]:
+    """Say for each replica and cloud method why a fault cannot be used now."""
+    kinds = [t.kind for t in exp.targets]
+    ways = [(k, m) for k in kinds for m in ((READ_FAULT, STORED_FAULT) if k == S3 else (READ_FAULT,))]
+    return {"ways": [
+        {"replica": kind, "method": method if kind == S3 else None, "refused": {
+            name: reason for name in FAULTS | CLOUD_ONLY
+            if (reason := why_not(exp.box, kinds, FaultSpec(name, replica=kind, method=method)))
+        }}
+        for kind, method in ways
+    ]}
+
+
 def file_name(exp: Experiment, number: int | None) -> str | None:
     """Return the file at ``number`` in the list the page was given (UI-10)."""
     if number is None:
         return None
-    files = sorted(exp.manifest.files)[:MAX_FILES_LISTED] if exp.manifest else []
+    files = sorted(exp.manifest.files) if exp.manifest else []
     if not 0 <= number < len(files):
         raise NotPossible("no such file in this backup")
     return files[number]

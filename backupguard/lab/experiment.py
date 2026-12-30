@@ -90,6 +90,7 @@ class Experiment:
     def __init__(self, root: Path | None = None, cloud: Cloud | None = None) -> None:
         self.root = root
         self.cloud = cloud
+        self.listener: Any = None  # also told what is logged
         self.state = State.IDLE
         self.box: Sandbox | None = None
         self.error: str | None = None
@@ -123,6 +124,8 @@ class Experiment:
 
     def log(self, level: str, message: str) -> None:
         event = Event(datetime.now(timezone.utc).isoformat(timespec="milliseconds"), level, message)
+        if self.listener and level != "INFO":  # INFO is the output of the commands
+            self.listener.add("experiment", level, message)
         with self._lock:
             self.events.append(event)
             if self.box:
@@ -214,6 +217,13 @@ class Experiment:
         cloud = self.cloud
         return Target(S3, f"lab-{box.experiment_id}", cloud.location, cloud.environment(),
                       cloud.config.upload_threads)
+
+    def source_size(self) -> int:
+        return _measure(self._box())[0]
+
+    @property
+    def uses_cloud(self) -> bool:
+        return any(t.kind == S3 for t in self.targets)
 
     def target(self, kind: str | None) -> Target:
         for target in self.targets:

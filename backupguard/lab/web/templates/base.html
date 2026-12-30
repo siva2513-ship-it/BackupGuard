@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   {% if token %}<meta name="lab-token" content="{{ token }}">{% endif %}
-  <title>{% block title %}{{ tabs[path] }}{% endblock %} · BackupGuard Lab</title>
+  <title>{% block title %}{{ title }}{% endblock %} · BackupGuard Lab</title>
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/vendor/bootstrap.min.css">
   <link rel="stylesheet" href="/static/lab.css">
@@ -19,11 +19,11 @@
       </div>
       {% if login %}<button class="btn btn-sm btn-outline-secondary" id="logout" type="button">Log out</button>{% endif %}
     </div>
-    {% if tabs %}
+    {% if navigation %}
     <nav class="container-xxl lab-tabs" aria-label="Lab pages">
-      {% for link, name in tabs.items() %}
+      {% for pages in navigation.values() %}{% for link, name, _, _ in pages %}
       <a href="{{ link }}" {% if link == path %}class="active" aria-current="page"{% endif %}>{{ name }}</a>
-      {% endfor %}
+      {% endfor %}{% endfor %}
     </nav>
     {% endif %}
   </header>

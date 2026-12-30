@@ -14,6 +14,7 @@ from ..experiment import Experiment, InvalidAction, State
 from ..job import Job
 from ..sandbox import LabError
 from ..stress import StressTest
+from ..workspace import Workspace, WorkspaceJob
 from .settings import Settings
 
 log = logging.getLogger(__name__)
@@ -25,12 +26,17 @@ class ServerBusy(LabError):
 
 
 class Visitor:
-    def __init__(self, settings: Settings, slots: threading.Semaphore) -> None:
-        self.experiment = Experiment(settings.root)
+    def __init__(
+        self, settings: Settings, slots: threading.Semaphore, workspace: Workspace | None = None
+    ) -> None:
+        self.experiment = Experiment(settings.root, workspace.cloud if workspace else None)
+        if workspace:
+            self.experiment.listener = workspace.activity
         # The other pages. They make their own sandboxes.
         self.suite = Suite(settings.root)
         self.stress = StressTest(settings.root)
         self.benchmark = Benchmark(settings.root)
+        self.library = WorkspaceJob(workspace) if workspace else None
         self.token = secrets.token_urlsafe(32)  # sent back with every change
         self.message: str | None = None  # why the last action did not work
         self.last_seen = time.monotonic()
@@ -61,8 +67,18 @@ class Visitor:
 
     @property
     def running_job(self) -> str | None:
-        jobs = {"edge cases": self.suite, "stress test": self.stress, "benchmark": self.benchmark}
-        return next((name for name, job in jobs.items() if job.running), None)
+        jobs = {"edge cases": self.suite, "stress test": self.stress, "benchmark": self.benchmark,
+                "dataset": self.library}
+        return next((name for name, job in jobs.items() if job and job.running), None)
+
+    def stop_cloud(self) -> bool:
+        """Cancel what is running, if it uses S3."""
+        progress = self.experiment.progress
+        if self.library and self.library.running and self.library.uses_cloud:
+            return self.library.cancel()
+        if self.experiment.uses_cloud and progress and self.experiment.cancel():
+            return True
+        return False
 
     def start_job(self, job: Job, work: object) -> None:
         """Run ``job`` in the background. A visitor runs one thing at a time."""
@@ -107,8 +123,9 @@ class Visitor:
             self.experiment.log("WARNING", f"stopped: longer than {self._limit // 60} minutes")
 
     def _cancel_jobs(self) -> None:
-        for job in (self.suite, self.stress, self.benchmark):
-            job.cancel()
+        for job in (self.suite, self.stress, self.benchmark, self.library):
+            if job:
+                job.cancel()
 
     def reset(self) -> None:
         with self.lock:
@@ -131,8 +148,9 @@ class Visitor:
 
 
 class Visitors:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, workspace: Workspace | None = None) -> None:
         self._settings = settings
+        self._workspace = workspace
         self._slots = threading.Semaphore(settings.max_running)
         self._by_id: dict[str, Visitor] = {}
         self._lock = threading.Lock()
@@ -145,7 +163,9 @@ class Visitors:
             if len(self._by_id) >= self._settings.max_visitors:
                 raise ServerBusy("all places are taken; try again in a few minutes")
             visitor_id = secrets.token_urlsafe(32)
-            visitor = self._by_id[visitor_id] = Visitor(self._settings, self._slots)
+            visitor = self._by_id[visitor_id] = Visitor(
+                self._settings, self._slots, self._workspace
+            )
             return visitor_id, visitor
 
     def get(self, visitor_id: str | None) -> Visitor | None:
@@ -161,10 +181,15 @@ class Visitors:
         if visitor:
             visitor.close()
 
+    def stop_cloud(self) -> int:
+        with self._lock:
+            everyone = list(self._by_id.values())
+        return sum(visitor.stop_cloud() for visitor in everyone)
+
     def remove_idle(self) -> None:
         oldest = time.monotonic() - self._settings.idle_minutes * 60
         with self._lock:
-            idle = [i for i, v in self._by_id.items() if v.last_seen < oldest and not v.busy]
+            idle = [i for i, v in self._by_id.items() if v.last_seen < oldest and not v.busy and not v.streams]
         for visitor_id in idle:
             self.remove(visitor_id)
 

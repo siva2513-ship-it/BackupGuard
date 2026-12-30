@@ -11,6 +11,7 @@ from the page, so another website cannot trigger it.
 import asyncio
 import hmac
 import json
+import re
 import tempfile
 import time
 from collections import deque
@@ -35,39 +36,66 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..dataset_generator import DEFAULT_SEED, MIB, SINGLE_SIZES, DatasetSpec
-from ..benchmark import MAX_TRIALS, Plan, as_csv
+from ..benchmark import MAX_TRIALS, Plan, as_csv, environment
+from ..cloud import Cloud
+from ..cloud_store import STORED_FAULT
 from ..edge_cases import CASES, find
-from ..experiment import InvalidAction
-from ..fault_injector import MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
+from ..experiment import MODES, InvalidAction
+from ..fault_injector import CLOUD_ONLY, MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
+from ..monitor import Monitor
 from ..sandbox import LabError, delete_abandoned
 from ..stress import WORKLOADS, custom
-from .chunks import chunk, chunk_map
+from ..verification_adapter import S3
+from ..workspace import Workspace
+from .chunks import chunk, chunk_map, chunk_sizes
+from .content_api import add_content_api
 from .settings import Settings
-from .views import compare, edge_cases, file_name, hide_path, snapshot, stress
+from .views import compare, edge_cases, faults, file_name, hide_path, snapshot, stress
 from .visitors import ServerBusy, Visitor, Visitors
+from .workspace_api import add_workspace_api, confirm_cloud
 
 HERE = Path(__file__).parent
 MAX_BODY = 16 * 1024
+MAX_FILE_LIST = 32 * 1024**2  # the names of the files to upload
+_PIECE = re.compile(r"/api/uploads/[0-9a-f]{16}/files/\d+")
 MAX_STREAMS = 4  # open pages per visitor
 POLL_SECONDS = 0.25
 HEARTBEAT_SECONDS = 15
 MAX_FAILED_LOGINS = 10  # per minute, from everyone together
 
-TABS = {
-    "/": "Live Experiment",
-    "/edge-cases": "Edge Case Testing",
-    "/stress": "Stress Testing",
-    "/benchmarks": "Benchmark Results",
+# Every page: (address, name, template, icon). The first two groups and the last
+# need the workspace, which a public server does not have.
+NAVIGATION = {
+    "Workspace": [
+        ("/", "Overview", "overview.html", "grid"),
+        ("/datasets", "Datasets", "datasets.html", "folder"),
+        ("/backups", "Backups", "backups.html", "layers"),
+        ("/storage", "Storage Connections", "storage.html", "cloud"),
+    ],
+    "Verification": [
+        ("/verification", "Verification Center", "verification.html", "shield"),
+        ("/chunks", "Chunk Explorer", "chunks.html", "blocks"),
+        ("/audits", "Audit History", "audits.html", "clock"),
+        ("/manifests", "Manifest Explorer", "manifests.html", "file"),
+    ],
+    "Experimentation": [
+        ("/lab", "BackupGuard Lab", "experiment.html", "flask"),
+        ("/faults", "Fault Injection", "faults.html", "bolt"),
+        ("/edge-cases", "Edge Cases", "edge_cases.html", "check"),
+        ("/stress", "Stress Testing", "stress.html", "gauge"),
+        ("/benchmarks", "Benchmarks", "benchmark.html", "bars"),
+    ],
+    "System": [
+        ("/activity", "Activity Logs", "activity.html", "list"),
+        ("/monitor", "Resource Monitor", "monitor.html", "pulse"),
+        ("/settings", "Settings", "settings.html", "gear"),
+    ],
 }
-TEMPLATES = {
-    "/": "experiment.html",
-    "/edge-cases": "edge_cases.html",
-    "/stress": "stress.html",
-    "/benchmarks": "benchmark.html",
-}
+PUBLIC_PAGES = {"/lab", "/chunks", "/faults", "/edge-cases", "/stress", "/benchmarks"}
 
 SECURITY_HEADERS = {
-    "content-security-policy": "default-src 'self'; img-src 'self' data:; object-src 'none'; "
+    "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; "
+    "frame-src 'self'; object-src 'none'; "
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "same-origin",
@@ -85,7 +113,19 @@ class GenerateBody(_Body):
     seed: int = DEFAULT_SEED
 
 
+class LoadBody(_Body):
+    dataset: str
+
+
+class BackupBody(_Body):
+    mode: str = "local"
+    confirmed: bool = False
+
+
 class InjectBody(_Body):
+    replica: str | None = None
+    method: str = "read"
+    confirmed: bool = False
     fault: str
     position: float = 50.0
     quantity: int = 1
@@ -127,7 +167,8 @@ class _Guard:
 
         async def send_with_headers(message) -> None:
             if message["type"] == "http.response.start":
-                extra = dict(SECURITY_HEADERS)
+                # Previews bring their own, stricter ones.
+                extra = {} if scope["path"].startswith("/api/content/") else dict(SECURITY_HEADERS)
                 if not scope["path"].startswith("/static/"):
                     extra["cache-control"] = "no-store"
                 message["headers"] = [
@@ -135,9 +176,11 @@ class _Guard:
                 ]
             await send(message)
 
-        if scope["path"] != "/api/upload":  # which counts its own bytes
+        # These two count their own bytes.
+        if scope["path"] != "/api/upload" and not _PIECE.fullmatch(scope["path"]):
             length = headers.get(b"content-length", b"0")
-            if b"transfer-encoding" in headers or not length.isdigit() or int(length) > MAX_BODY:
+            limit = MAX_FILE_LIST if scope["path"] == "/api/uploads" else MAX_BODY
+            if b"transfer-encoding" in headers or not length.isdigit() or int(length) > limit:
                 response = JSONResponse({"detail": "request is too large"}, 413)
                 await response(scope, receive, send_with_headers)
                 return
@@ -145,7 +188,15 @@ class _Guard:
 
 
 def create_app(settings: Settings) -> FastAPI:
-    visitors = Visitors(settings)
+    cloud = Cloud(settings.workspace) if settings.workspace else None
+    workspace = Workspace(settings.workspace, cloud) if cloud else None
+    monitor = Monitor()
+    visitors = Visitors(settings, workspace)
+    navigation = {
+        title: [p for p in pages if workspace or p[0] in PUBLIC_PAGES]
+        for title, pages in NAVIGATION.items()
+    }
+    navigation = {title: pages for title, pages in navigation.items() if pages}
     templates = Jinja2Templates(HERE / "templates")
     cookie = "__Host-lab" if settings.public else "lab"
     failed_logins: deque[float] = deque(maxlen=MAX_FAILED_LOGINS)
@@ -153,6 +204,7 @@ def create_app(settings: Settings) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await run_in_threadpool(delete_abandoned, settings.root)
+        monitor.start()
 
         async def tidy() -> None:
             while True:
@@ -163,9 +215,12 @@ def create_app(settings: Settings) -> FastAPI:
         yield
         task.cancel()
         await run_in_threadpool(visitors.remove_all)
+        await run_in_threadpool(monitor.stop)
+        if workspace:
+            workspace.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.visitors = visitors
+    app.state.visitors, app.state.workspace = visitors, workspace
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
     app.add_middleware(_Guard)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -216,12 +271,14 @@ def create_app(settings: Settings) -> FastAPI:
             if settings.password is not None:
                 return RedirectResponse("/login", 303)
             visitor_id, visitor = visitors.add()
+        _, title, template, _ = next(p for g in navigation.values() for p in g if p[0] == path)
         context = {
-            "tabs": TABS, "path": path, "token": visitor.token, "login": settings.password is not None,
+            "navigation": navigation, "path": path, "title": title, "token": visitor.token,
+            "login": settings.password is not None, "workspace": workspace is not None,
         }
         if path == "/benchmarks":
             context.update(max_trials=MAX_TRIALS, seed=DEFAULT_SEED)
-        elif path != "/edge-cases":
+        elif path in ("/lab", "/faults", "/stress", "/datasets"):
             largest = min(settings.max_file_mib, settings.max_total_mib)
             context.update(
                 sizes=[s // MIB for s in SINGLE_SIZES if s // MIB <= largest],
@@ -235,14 +292,18 @@ def create_app(settings: Settings) -> FastAPI:
                     ("Silent: size and time stay the same", SILENT),
                     ("Visible: a real change to the files", VISIBLE),
                     ("Simulated: happens during the check", SIMULATED),
+                    ("Control", CLOUD_ONLY),
                 ],
             )
-        response = templates.TemplateResponse(request, TEMPLATES[path], context)
+        response = templates.TemplateResponse(request, template, context)
         set_cookie(response, visitor_id)
         return response
 
-    for path in TABS:
-        app.get(path)(page)
+    for group in navigation.values():
+        for address, *_ in group:
+            app.get(address)(page)
+    if workspace is None:
+        app.get("/")(lambda: RedirectResponse("/lab", 303))
 
     @app.get("/login")
     def login_page(request: Request) -> Response:
@@ -311,15 +372,34 @@ def create_app(settings: Settings) -> FastAPI:
             raise
         return {"ok": True}
 
+    @app.post("/api/load", status_code=202)
+    def load(body: LoadBody, visitor: Editor) -> dict[str, bool]:
+        if workspace is None:
+            raise HTTPException(404)
+        entry, source = workspace.get(body.dataset), workspace.source(body.dataset)
+        description = {k: entry[k] for k in ("id", "name", "kind", "files", "bytes")}
+        visitor.start(
+            "generate", lambda: visitor.experiment.load(source, entry["bytes"], description))
+        return {"ok": True}
+
     @app.post("/api/backup", status_code=202)
-    def backup(visitor: Editor) -> dict[str, bool]:
-        visitor.start("backup", visitor.experiment.create_backup)
+    def backup(visitor: Editor, body: BackupBody = BackupBody()) -> dict[str, bool]:
+        exp = visitor.experiment
+        if S3 in MODES.get(body.mode, ()) and "backup" in visitor.allowed():
+            # The new objects are read back, then checked once clean and once damaged.
+            confirm_cloud(cloud, exp.source_size(), 3, body.confirmed, "Back up this experiment to S3")
+        visitor.start("backup", lambda: exp.create_backup(body.mode))
         return {"ok": True}
 
     @app.post("/api/inject", status_code=202)
     def inject(body: InjectBody, visitor: Editor) -> dict[str, bool]:
         file = file_name(visitor.experiment, body.file_number)
-        spec = FaultSpec(body.fault, body.position, body.quantity, body.seed, file)
+        spec = FaultSpec(body.fault, body.position, body.quantity, body.seed, file, body.replica,
+                         body.method)
+        if body.replica == S3 and body.method == STORED_FAULT and visitor.experiment.manifest:
+            files = visitor.experiment.manifest.files
+            size = files[file].size if file else max(f.size for f in files.values())
+            confirm_cloud(cloud, size, 1, body.confirmed, "Upload a damaged variant to S3")
         visitor.start("inject", lambda: visitor.experiment.inject_fault(spec))
         return {"ok": True}
 
@@ -411,17 +491,40 @@ def create_app(settings: Settings) -> FastAPI:
     def state(visitor: Reader) -> dict[str, Any]:
         return snapshot(visitor)
 
+    @app.get("/api/faults")
+    def possible_faults(visitor: Reader) -> dict[str, Any]:
+        return faults(visitor.experiment)
+
+    @app.get("/api/files")
+    def experiment_files(visitor: Reader) -> dict[str, Any]:
+        manifest = visitor.experiment.manifest
+        files = sorted(manifest.files.values(), key=lambda f: f.path) if manifest else []
+        return {"files": [[f.path, f.size, len(f.chunks)] for f in files]}
+
     @app.get("/api/compare")
-    def compare_file(visitor: Reader, file_number: int | None = None) -> dict[str, Any]:
-        return compare(visitor, file_number)
+    def compare_file(
+        visitor: Reader, file_number: int | None = None, replica: str | None = None
+    ) -> dict[str, Any]:
+        return compare(visitor, file_number, replica)
 
     @app.get("/api/chunks")
-    def chunks(visitor: Reader) -> dict[str, Any]:
-        return chunk_map(visitor)
+    def chunks(visitor: Reader, replica: str | None = None) -> dict[str, Any]:
+        return chunk_map(visitor, replica)
+
+    @app.get("/api/chunk-sizes")
+    def sizes_of_chunks(visitor: Reader, replica: str | None = None) -> dict[str, Any]:
+        return chunk_sizes(visitor, replica)
 
     @app.get("/api/chunks/{number}")
-    def one_chunk(visitor: Reader, number: int) -> dict[str, Any]:
-        return chunk(visitor, number)
+    def one_chunk(visitor: Reader, number: int, replica: str | None = None) -> dict[str, Any]:
+        return chunk(visitor, number, replica)
+
+    @app.get("/api/export")
+    def export_experiment(visitor: Reader) -> Response:
+        """Everything known about this experiment, for the jury to keep."""
+        text = json.dumps({**snapshot(visitor), "environment": environment()}, indent=2)
+        name = 'attachment; filename="backupguard-experiment.json"'
+        return Response(text, 200, {"content-disposition": name}, "application/json")
 
     @app.get("/api/log")
     def download_log(visitor: Reader) -> Response:
@@ -475,6 +578,9 @@ def create_app(settings: Settings) -> FastAPI:
             stream(), media_type="text/event-stream", headers={"x-accel-buffering": "no"}
         )
 
+    add_content_api(app, Reader, workspace)
+    if workspace:
+        add_workspace_api(app, Reader, Editor, settings, workspace, monitor)
     return app
 
 

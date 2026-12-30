@@ -1,6 +1,9 @@
-"""Start the Lab: ``python -m backupguard.lab``. Settings are in web/settings.py."""
+"""Start the web app: ``python -m backupguard.lab``. Settings are in web/settings.py."""
 
+import socket
 import sys
+import threading
+import webbrowser
 
 import uvicorn
 
@@ -12,13 +15,25 @@ from .web.settings import Settings
 def main() -> int:
     try:
         settings = Settings.from_environment()
+        with socket.socket() as probe:
+            if probe.connect_ex((settings.host, settings.port)) == 0:
+                raise LabError(
+                    f"something already answers at http://{settings.host}:{settings.port}. If it is "
+                    "BackupGuard, use that window; otherwise set LAB_PORT to another number"
+                )
+        app = create_app(settings)
     except LabError as exc:
-        print(f"backupguard lab: {exc}", file=sys.stderr)
+        print(f"BackupGuard: {exc}", file=sys.stderr)
         return 2
-    print(f"BackupGuard Lab: http://{settings.host}:{settings.port}  (Ctrl+C to stop)", flush=True)
+    address = f"http://{settings.host}:{settings.port}"
+    print(f"BackupGuard: {address}  (Ctrl+C to stop)", flush=True)
+    if settings.open_browser:
+        timer = threading.Timer(1.5, webbrowser.open, [address])
+        timer.daemon = True
+        timer.start()
     # One process only: experiments are kept in its memory.
     uvicorn.run(
-        create_app(settings),
+        app,
         host=settings.host,
         port=settings.port,
         log_level="warning",

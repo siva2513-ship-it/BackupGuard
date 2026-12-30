@@ -47,7 +47,7 @@ class Client:
         return self.request("POST", path, json=body, **kwargs)
 
     def open(self):
-        r = self.get("/")
+        r = self.get("/lab")
         assert r.status_code == 200, r.text
         self.token = r.text.split('name="lab-token" content="')[1].split('"')[0]
         return self
@@ -331,7 +331,7 @@ def _log_in(url, password=PASSWORD):
 def test_login(serve):
     url, _ = serve(password=PASSWORD)
     nobody = Client(url)
-    for path in app_module.TABS:
+    for path in app_module.PUBLIC_PAGES:
         r = nobody.get(path)
         assert r.status_code == 303 and r.headers["location"] == "/login"
     assert nobody.get("/api/state").status_code == 401
@@ -363,7 +363,7 @@ def test_public_server_uses_https_only_cookies(serve):
 def test_places_are_limited_and_freed(serve, monkeypatch):
     url, app = serve(max_visitors=2)
     one, two = Client(url).open(), Client(url).open()
-    assert Client(url).get("/").status_code == 503
+    assert Client(url).get("/lab").status_code == 503
     _experiment(one)
     monkeypatch.setattr("backupguard.lab.web.visitors.UNUSED_SECONDS", 0)
     time.sleep(0.02)
@@ -424,7 +424,7 @@ def test_settings():
 
 
 def test_pages(client):
-    page = client.get("/").text
+    page = client.get("/lab").text
     for fault in FAULTS:
         assert f'value="{fault}"' in page
     assert "Run custom test" in client.get("/stress").text
@@ -432,7 +432,7 @@ def test_pages(client):
 
 
 def test_pages_work_without_internet_and_without_inline_code(client):
-    r = client.get("/")
+    r = client.get("/lab")
     assert "default-src 'self'" in r.headers["content-security-policy"]
     assert "http://" not in r.text and "https://" not in r.text and "style=" not in r.text
     static = Path(app_module.__file__).parent / "static"

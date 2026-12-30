@@ -21,6 +21,7 @@ from ..dataset_generator import (
     DatasetSpec,
 )
 from ..sandbox import LabError
+from ..workspace import default_workspace
 
 LOCAL = {"localhost", "127.0.0.1"}
 MIN_PASSWORD = 12
@@ -29,7 +30,7 @@ MIN_PASSWORD = 12
 @dataclass(frozen=True)
 class Settings:
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = 5000
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
     password: str | None = field(default=None, repr=False)
     max_file_mib: int = MAX_FILE_SIZE // MIB
@@ -41,8 +42,13 @@ class Settings:
     max_run_minutes: int = 30
     idle_minutes: int = 60
     root: Path | None = None  # where experiments are kept
+    # The user's datasets, lasting backups and cloud access. Never on a public server.
+    workspace: Path | None = None
+    open_browser: bool = False
 
     def __post_init__(self) -> None:
+        if self.public and self.workspace:
+            raise LabError("the workspace is only for this computer, not for a public server")
         if self.public and len(self.password or "") < MIN_PASSWORD:
             raise LabError(
                 f"set LAB_PASSWORD ({MIN_PASSWORD} characters or more) before the Lab can be "
@@ -94,6 +100,11 @@ class Settings:
         if public:  # a small hosted server, not a laptop
             values.update(max_file_mib=256, max_total_mib=256, max_files=1000, max_upload_mib=20,
                           max_running=1, max_run_minutes=5, idle_minutes=15)
+        else:
+            values.update(max_run_minutes=24 * 60, idle_minutes=24 * 60, open_browser=True,
+                          workspace=Path(env.get("LAB_WORKSPACE") or default_workspace()))
+            if env.get("LAB_NO_BROWSER"):
+                values["open_browser"] = False
         for name in ("port", "max_file_mib", "max_total_mib", "max_files", "max_upload_mib",
                      "max_visitors", "max_running", "max_run_minutes", "idle_minutes"):
             if text := env.get(f"LAB_{name.upper()}"):
