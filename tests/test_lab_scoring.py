@@ -40,7 +40,7 @@ def test_l3_is_right_about_every_fault(exp, fault):
     assert verdict["correct"] and verdict["observed"] == [EXPECTED[fault]], verdict
     could_not_check = {"unreachable", "permission_denied", "interrupted", "source_changing"}
     assert verdict["outcome"] == ("inconclusive" if fault in could_not_check else "detected")
-    assert verdict["located"] is (True if fault in SILENT | {"truncate": 0} else None)
+    assert verdict["located"] is (True if fault in SILENT | {"truncate": 0, "overwrite": 0} else None)
     trust = {"manifest_tamper": "failed", "manifest_rollback": "failed", "wrong_key": "failed",
              "unreachable": "not checked", "interrupted": "not checked"}
     assert result["l3"]["manifest_trust"] == trust.get(fault, "authenticated")

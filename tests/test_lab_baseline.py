@@ -18,6 +18,7 @@ EXPECTED = {
     **dict.fromkeys(SILENT, (NO_PROBLEM, NO_PROBLEM)),
     "truncate": (NO_PROBLEM, PROBLEM),
     "append": (NO_PROBLEM, PROBLEM),
+    "overwrite": (NO_PROBLEM, PROBLEM),
     "missing": (PROBLEM, PROBLEM),
     "stale": (NO_PROBLEM, NO_PROBLEM),
     "orphan": (NO_PROBLEM, NO_PROBLEM),

@@ -34,6 +34,7 @@ EXPECTED = {
     **dict.fromkeys(SILENT, CORRUPTED),
     "truncate": CONTENT_MISMATCH,
     "append": CONTENT_MISMATCH,
+    "overwrite": CONTENT_MISMATCH,
     "missing": MISSING,
     "stale": STALE,
     "orphan": ORPHANED,

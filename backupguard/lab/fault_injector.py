@@ -26,6 +26,7 @@ from .sandbox import LabError, Sandbox
 from .worker import INTERRUPTED, PERMISSION_DENIED, SIMULATED, SOURCE_CHANGING
 
 ZERO_BLOCK = 4 * KIB
+OVERWRITE_SIZE = 64 * KIB
 MAX_QUANTITY = 1000
 MAX_CHANGES_LISTED = ZERO_BLOCK
 
@@ -42,6 +43,7 @@ SILENT = {
 VISIBLE = {
     "truncate": "End of the stored file cut off",
     "append": "Bytes added to the stored file",
+    "overwrite": "Unrelated content written over the stored file",
     "missing": "Stored file deleted",
     "stale": "Older version put back over the newest one",
     "orphan": "Unknown file added to the store",
@@ -269,6 +271,25 @@ def _resize(target: _Target, size: int, extra: bytes = b"") -> dict[str, Any]:
     }
 
 
+def _overwrite(target: _Target) -> dict[str, Any]:
+    path = target.stored
+    before = os.stat(path)
+    # Another size too, as unrelated content would have.
+    content = target.rng.randbytes(OVERWRITE_SIZE + (before.st_size == OVERWRITE_SIZE))
+    with open(path, "r+b") as f:
+        f.truncate(0)
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    if path.read_bytes() != content:
+        raise LabError("the damage was not written")
+    return {
+        "where": "store", "key": _key(target.entry), **_describe(before, os.stat(path)),
+        "ranges": [[0, max(before.st_size, len(content)) - 1]],
+        "bytes_changed": max(before.st_size, len(content)), "changes": [],
+    }
+
+
 def _missing(target: _Target) -> dict[str, Any]:
     return {"where": "store", "key": _key(target.entry), **_delete(target.stored)}
 
@@ -387,6 +408,7 @@ _APPLY: dict[str, Callable[[_Target], dict[str, Any]]] = {
     "zero_fill": _zero_fill,
     "truncate": lambda t: _resize(t, t.offset),
     "append": lambda t: _resize(t, t.entry.size, t.rng.randbytes(t.spec.quantity)),
+    "overwrite": _overwrite,
     "missing": _missing,
     "stale": _stale,
     "orphan": _orphan,
