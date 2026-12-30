@@ -127,6 +127,7 @@ def test_whole_experiment(client):
     assert done["state"] == "COMPLETED" and done["allowed"] == ["reset"]
     result = done["result"]
     assert [b["verdict"] for b in result["baselines"]] == ["no problem found"] * 2
+    assert [b["outcome"] for b in result["baselines"]] == ["missed"] * 2
     assert result["l3"]["counts"] == {"CORRUPTED": 1, "VERIFIED": 5}
     assert result["score"]["correct"] and result["score"]["located"]
     after = client.get("/api/compare").json()
@@ -423,6 +424,17 @@ def test_pages_work_without_internet_and_without_inline_code(client):
     assert client.get("/static/%2e%2e/app.py").status_code == 404
 
 
+@pytest.mark.parametrize("fault, outcomes", [
+    (None, ["correctly healthy"] * 2), ("truncate", ["missed", "detected"]),
+    ("unreachable", ["inconclusive"] * 2), ("permission_denied", [None] * 2),
+])
+def test_timestamp_checks_are_compared_with_the_truth(client, fault, outcomes):
+    _experiment(client)
+    if fault:
+        client.do("inject", {"fault": fault})
+    assert [b["outcome"] for b in client.do("verify")["result"]["baselines"]] == outcomes
+
+
 def test_no_secret_reaches_the_page(serve):
     url, app = serve(password=PASSWORD)
     client, _ = _log_in(url)
@@ -430,10 +442,17 @@ def test_no_secret_reaches_the_page(serve):
     _experiment(client)
     client.do("inject", {"fault": "bit_flip"})
     client.do("verify")
-    key = app.state.visitors.get(client.id).experiment.box.key_b64
+    box = app.state.visitors.get(client.id).experiment.box
+    key, folder = box.key_b64, box.path.parent.name
+    assert "<sandbox>" in client.get("/api/log").text
+    stream = client.get("/api/events", stream=True)
+    live = b"".join(line for line, _ in zip(stream.iter_lines(), range(9))).decode()
+    stream.close()
+    assert "<sandbox>" in live and str(box.path.parent) not in live.replace("\\\\", "\\")
     for path in ("/", "/api/state", "/api/compare", "/api/log"):
         text = client.get(path).text
         assert key not in text and PASSWORD not in text
+        assert f"{folder}/exp-" not in text.replace("\\\\", "/").replace("\\", "/")
 
 
 def test_the_password_is_not_given_to_the_commands(serve, monkeypatch):

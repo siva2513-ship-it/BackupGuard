@@ -39,7 +39,7 @@ from ..experiment import InvalidAction
 from ..fault_injector import MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
 from ..sandbox import LabError, delete_abandoned
 from .settings import Settings
-from .views import compare, file_name, snapshot
+from .views import compare, file_name, hide_path, snapshot
 from .visitors import ServerBusy, Visitor, Visitors
 
 HERE = Path(__file__).parent
@@ -334,7 +334,8 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.get("/api/log")
     def download_log(visitor: Reader) -> Response:
-        lines = [f"{e.time} {e.level:7} {e.message}\n" for e in list(visitor.experiment.events)]
+        exp = visitor.experiment
+        lines = [f"{e.time} {e.level:7} {hide_path(exp, e.message)}\n" for e in list(exp.events)]
         headers = {"content-disposition": 'attachment; filename="backupguard-lab.txt"'}
         return PlainTextResponse("".join(lines), headers=headers)
 
@@ -357,7 +358,10 @@ def create_app(settings: Settings) -> FastAPI:
                     new = log[sent:]
                     if new:
                         sent += len(new)
-                        yield _event("log", [[e.time, e.level, e.message] for e in new])
+                        exp = visitor.experiment
+                        yield _event(
+                            "log", [[e.time, e.level, hide_path(exp, e.message)] for e in new]
+                        )
                     text = _event("state", await run_in_threadpool(snapshot, visitor))
                     if text != shown:
                         shown = text

@@ -141,7 +141,9 @@ function showVerdicts(result) {
     return;
   }
   for (const b of result.baselines) {
-    verdict(b.method, b.verdict[0].toUpperCase() + b.verdict.slice(1), VERDICT_STYLE[b.verdict], [
+    const missed = b.outcome === "missed";
+    verdict(b.method, b.verdict[0].toUpperCase() + b.verdict.slice(1), missed ? "warning" : VERDICT_STYLE[b.verdict], [
+      ["Compared with the truth", missed ? "missed the damage" : b.outcome, missed || b.outcome === "false alarm" ? "corrupted" : ""],
       ["Reason", b.problems[0]?.problem], ["Files checked", b.files_checked],
       ["Time", seconds(b.seconds)], ["Contents read", "none"],
     ]);

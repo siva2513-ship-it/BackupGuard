@@ -1,7 +1,8 @@
 """What the page is allowed to see of an experiment.
 
 Long lists are cut to a size a browser can show; the numbers beside them are
-always the full ones. The signing key is never included.
+always the full ones. The signing key is never included, and the folder of the
+experiment is shown as ``<sandbox>`` so the page does not reveal the server's paths.
 """
 
 from __future__ import annotations
@@ -14,9 +15,11 @@ from typing import Any
 
 from ...hashing import sha256_file
 from ...status import VERIFIED
+from ..baseline import COULD_NOT_CHECK, PROBLEM
 from ..experiment import Experiment, InvalidAction, State
 from ..fault_injector import NotPossible
 from ..sandbox import SandboxError
+from ..scoring import CORRECTLY_HEALTHY, DETECTED, FALSE_ALARM, INCONCLUSIVE, MISSED
 from .visitors import Visitor
 
 MAX_FILES_LISTED = 200
@@ -32,13 +35,13 @@ def snapshot(visitor: Visitor) -> dict[str, Any]:
     return {
         "state": exp.state.value,
         "allowed": visitor.allowed(),
-        "message": visitor.message,
+        "message": hide_path(exp, visitor.message) if visitor.message else None,
         "experiment_id": box.experiment_id if box else None,
         "dataset": exp.dataset,
         "backup": {k: v for k, v in summary.items() if k != "sha256"} if summary else None,
         "files": sorted(manifest.files)[:MAX_FILES_LISTED] if manifest else [],
         "fault": _fault(exp.fault),
-        "result": _result(exp.result),
+        "result": _result(exp),
         "seconds": dict(exp.metrics),
     }
 
@@ -111,25 +114,49 @@ def _fault(fault: dict[str, Any] | None) -> dict[str, Any] | None:
     return shown
 
 
-def _result(result: dict[str, Any] | None) -> dict[str, Any] | None:
+def hide_path(exp: Experiment, text: str) -> str:
+    return text.replace(str(exp.box.path), "<sandbox>") if exp.box else text
+
+
+def _result(exp: Experiment) -> dict[str, Any] | None:
+    result = exp.result
     if result is None:
         return None
-    findings = result["l3"]["findings"]
+    fault, findings = exp.fault, result["l3"]["findings"]
     problems = [f for f in findings if f["status"] != VERIFIED]
     score = result["score"]
     return {
         "baselines": [
-            {**b, "problems": b["problems"][:MAX_FINDINGS], "problem_count": len(b["problems"])}
+            {
+                **b,
+                "problems": b["problems"][:MAX_FINDINGS],
+                "problem_count": len(b["problems"]),
+                "outcome": _baseline_outcome(b["verdict"], fault),
+            }
             for b in result["baselines"]
         ],
         "l3": {
             **{k: v for k, v in result["l3"].items() if k != "findings"},
             "counts": dict(sorted(Counter(f["status"] for f in findings).items())),
-            "problems": problems[:MAX_FINDINGS],
+            "problems": [
+                {k: hide_path(exp, v) if isinstance(v, str) else v for k, v in f.items()}
+                for f in problems[:MAX_FINDINGS]
+            ],
             "problem_count": len(problems),
         },
         "score": {**score, "false_alarms": len(score["false_alarms"])},
     }
+
+
+def _baseline_outcome(verdict: str, fault: dict[str, Any] | None) -> str | None:
+    """Compare a timestamp check with the truth, in the words used for L3."""
+    if fault and fault["simulated"]:
+        return None  # it happens during L3, after the timestamp checks have ended
+    if verdict == COULD_NOT_CHECK:
+        return INCONCLUSIVE
+    if fault:
+        return DETECTED if verdict == PROBLEM else MISSED
+    return FALSE_ALARM if verdict == PROBLEM else CORRECTLY_HEALTHY
 
 
 def _time(ns: int) -> str:
