@@ -35,7 +35,7 @@ purpose, and shows whether the real verifier notices.
 
 | Sprint | Content | Status |
 |---|---|---|
-| 1 | Sandbox, dataset generation, real backup with a clean L3 control | In progress |
+| 1 | Sandbox, dataset generation, real backup with a clean L3 control | Done |
 | 2 | Fault injection, separate fault record, timestamp baselines | |
 | 3 | L3 results compared with the fault record | |
 | 4 | Web page and live controls | |
@@ -49,3 +49,18 @@ purpose, and shows whether the real verifier notices.
 
 `ARCHITECTURE.md` section 14 and `requirements.txt` name FastAPI; the Lab
 request names Flask. This matters from Sprint 4.
+
+## Sprint 1 results (2026-12-31, one run each on the development laptop)
+
+| Dataset | Chunks | Generate | Backup | Clean L3 control |
+|---|---|---|---|---|
+| One 1 GiB file | 1,006 | 3.0 s | 5.9 s | 2.5 s |
+| 10,000 files of 4 KiB | 10,000 | 6.1 s | 54.2 s | 25.3 s |
+
+The two ran at the same time, so these are rough figures, not benchmark
+results. Times include starting Python. Not run yet: 2 GiB and 4 GiB files.
+
+Tests: 88 for the Lab, 482 existing ones, all passing.
+
+Files: `sandbox.py` (folders, path checks, clean-up), `dataset_generator.py`,
+`verification_adapter.py` (runs the real commands), `experiment.py` (states and log).
