@@ -38,7 +38,7 @@ purpose, and shows whether the real verifier notices.
 | 1 | Sandbox, dataset generation, real backup with a clean L3 control | Done |
 | 2 | Fault injection, separate fault record, timestamp baselines | Done |
 | 3 | L3 results compared with the fault record | Done |
-| 4 | Web page and live controls | |
+| 4 | Web page and live controls | Done |
 | 5 | Chunk map and bit view | |
 | 6 | Live progress, CPU and memory | |
 | 7 | 30 edge cases | |
@@ -141,3 +141,47 @@ injected position and the detected chunk as two different things.
 Tests: 216 for the Lab, 482 existing ones, all passing.
 
 Files: `worker.py`, `scoring.py`; `verification_adapter.py`, `fault_injector.py` and `experiment.py` extended.
+
+## Sprint 4 results (2026-12-31)
+
+The Live Experiment page works from start to finish in a real browser (Edge),
+at desktop and phone width, with no script errors and no requests to other
+sites. The other three tabs say `NOT IMPLEMENTED` until their sprints.
+
+### Start it
+
+```powershell
+cd $HOME\projects\BackupGuard
+python -m backupguard.lab
+```
+
+Then open http://127.0.0.1:8000. Press Ctrl+C to stop; every experiment is deleted.
+
+### Settings (environment variables)
+
+| Name | Default | On a public server |
+|---|---|---|
+| `LAB_PASSWORD` | none | required, 12 characters or more |
+| `LAB_ALLOWED_HOSTS` | `localhost,127.0.0.1` | your domain name; exact names only |
+| `LAB_HOST`, `LAB_PORT` | `127.0.0.1`, `8000` | |
+| `LAB_MAX_FILE_MIB`, `LAB_MAX_TOTAL_MIB` | 4096, 8192 | 256, 256 |
+| `LAB_MAX_FILES`, `LAB_MAX_UPLOAD_MIB` | 10000, 100 | 1000, 20 |
+| `LAB_MAX_VISITORS`, `LAB_MAX_RUNNING` | 5, 2 | 5, 1 |
+| `LAB_MAX_RUN_MINUTES`, `LAB_IDLE_MINUTES` | 30, 60 | 5, 15 |
+
+The server counts as public as soon as another host or host name is set. It
+then refuses to start without a password, and its cookie works over HTTPS only,
+so it needs an HTTPS proxy in front (Sprint 9).
+
+### Safety
+
+- Changes need a secret token from the page; requests from other websites are refused.
+- No request can name a path. A file to damage is chosen by its number in a list.
+- Each visitor has their own experiment. It is deleted on reset, on log-out, when idle, and when the server stops.
+- The page never receives the signing key, the password or the server's folder names.
+- After 10 wrong passwords in a minute, logging in is blocked for everyone for up to a minute.
+- Experiments live in the memory of one server process, so do not start several workers.
+
+Tests: 266 for the Lab, 482 existing ones, all passing. Not tested on Linux yet.
+
+Files: `web/` (`app.py`, `visitors.py`, `views.py`, `settings.py`, templates, static files) and `__main__.py`.
