@@ -8,8 +8,6 @@ have no test and no result.
 
 from __future__ import annotations
 
-import logging
-import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,11 +17,10 @@ from ..status import VERIFIED
 from .dataset_generator import KIB, MIB, Cancelled, DatasetSpec
 from .experiment import Experiment
 from .fault_injector import FaultSpec
+from .job import Job, log
 from .sandbox import LabError
 from .scoring import EXPECTED
 from .worker import SIMULATED
-
-log = logging.getLogger(__name__)
 
 PASSED, FAILED, ERROR, CANCELLED = "PASSED", "FAILED", "ERROR", "CANCELLED"
 NOT_RUN, WAITING, RUNNING = "NOT RUN", "WAITING", "RUNNING"
@@ -150,17 +147,14 @@ class CaseResult:
     evidence: dict[str, Any]
 
 
-class Suite:
+class Suite(Job):
     """Runs cases one after another and keeps their results in memory."""
 
     def __init__(self, root: Path | None = None) -> None:
-        self._root = root
-        self._lock = threading.Lock()
+        super().__init__(root)
         self._results: dict[int, CaseResult] = {}
         self._waiting: list[int] = []
         self._current: int | None = None
-        self._experiment: Experiment | None = None
-        self._cancel = threading.Event()
 
     def prepare(self, numbers: list[int]) -> None:
         """Queue cases and forget their earlier results."""
@@ -168,10 +162,10 @@ class Suite:
             if not find(number).implemented:
                 raise LabError(f"{find(number).id} is not implemented")
         with self._lock:
-            self._cancel.clear()
             self._waiting = list(numbers)
             for number in numbers:
                 self._results.pop(number, None)
+            self._begin()
 
     def run(self) -> None:
         """Run the queued cases."""
@@ -188,16 +182,7 @@ class Suite:
         finally:
             with self._lock:
                 self._waiting, self._current = [], None
-
-    def cancel(self) -> bool:
-        with self._lock:
-            if self._current is None and not self._waiting:
-                return False
-            self._cancel.set()
-            experiment = self._experiment
-        if experiment:
-            experiment.cancel()
-        return True
+            self._end()
 
     def state(self, case: EdgeCase) -> str:
         with self._lock:
@@ -215,42 +200,27 @@ class Suite:
             return self._results.get(number)
 
     def _run_case(self, case: EdgeCase) -> CaseResult:
-        exp = self._experiment = Experiment(self._root)
         started = time.perf_counter()
         state, problem = ERROR, None
-        try:
-            for step in (
-                lambda: exp.generate(case.dataset),
-                exp.create_backup,
-                lambda: exp.inject_fault(case.fault) if case.fault else None,
-                exp.verify,
-            ):
-                if self._cancel.is_set():
-                    raise Cancelled("cancelled")
-                step()
-            state = PASSED if exp.result["score"]["correct"] else FAILED
-        except Cancelled:
-            state, problem = CANCELLED, "cancelled"
-        except (LabError, OSError) as exc:
-            problem = str(exc)
-        except Exception as exc:
-            log.exception("%s failed", case.id)
-            problem = f"unexpected error: {type(exc).__name__}"
-        seconds = time.perf_counter() - started
-        result = exp.result
-        evidence = _without_path(_evidence(case, exp, state, problem), exp)
-        self._experiment = None
-        try:
-            exp.reset()
-        except (LabError, OSError):
-            log.exception("the files of %s could not be deleted", case.id)
-        return CaseResult(
-            state=state,
-            actual=result["score"]["observed"] if result else [],
-            seconds=seconds,
-            l3_seconds=result["l3"]["seconds"] if result else None,
-            evidence=evidence,
-        )
+        with self._sandboxed() as exp:
+            try:
+                self._perform(exp, case.dataset, case.fault)
+                state = PASSED if exp.result["score"]["correct"] else FAILED
+            except Cancelled:
+                state, problem = CANCELLED, "cancelled"
+            except (LabError, OSError) as exc:
+                problem = str(exc)
+            except Exception as exc:
+                log.exception("%s failed", case.id)
+                problem = f"unexpected error: {type(exc).__name__}"
+            result = exp.result
+            return CaseResult(
+                state=state,
+                actual=result["score"]["observed"] if result else [],
+                seconds=time.perf_counter() - started,
+                l3_seconds=result["l3"]["seconds"] if result else None,
+                evidence=_without_path(_evidence(case, exp, state, problem), exp),
+            )
 
 
 def find(number: int) -> EdgeCase:

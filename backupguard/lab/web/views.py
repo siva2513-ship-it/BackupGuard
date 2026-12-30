@@ -15,12 +15,11 @@ from typing import Any
 
 from ...hashing import sha256_file
 from ...status import VERIFIED
-from ..baseline import COULD_NOT_CHECK, PROBLEM
 from ..edge_cases import CASES
 from ..experiment import Experiment, InvalidAction, State
 from ..fault_injector import NotPossible
 from ..sandbox import SandboxError
-from ..scoring import CORRECTLY_HEALTHY, DETECTED, FALSE_ALARM, INCONCLUSIVE, MISSED
+from ..scoring import baseline_outcome
 from .visitors import Visitor
 
 MAX_FILES_LISTED = 200
@@ -166,7 +165,7 @@ def _result(exp: Experiment) -> dict[str, Any] | None:
                 **b,
                 "problems": b["problems"][:MAX_FINDINGS],
                 "problem_count": len(b["problems"]),
-                "outcome": _baseline_outcome(b["verdict"], fault),
+                "outcome": baseline_outcome(b["verdict"], fault),
             }
             for b in result["baselines"]
         ],
@@ -181,17 +180,6 @@ def _result(exp: Experiment) -> dict[str, Any] | None:
         },
         "score": {**score, "false_alarms": len(score["false_alarms"])},
     }
-
-
-def _baseline_outcome(verdict: str, fault: dict[str, Any] | None) -> str | None:
-    """Compare a timestamp check with the truth, in the words used for L3."""
-    if fault and fault["simulated"]:
-        return None  # it happens during L3, after the timestamp checks have ended
-    if verdict == COULD_NOT_CHECK:
-        return INCONCLUSIVE
-    if fault:
-        return DETECTED if verdict == PROBLEM else MISSED
-    return FALSE_ALARM if verdict == PROBLEM else CORRECTLY_HEALTHY
 
 
 def _time(ns: int) -> str:

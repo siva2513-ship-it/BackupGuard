@@ -28,6 +28,7 @@ from ..status import (
     UNSTABLE_FILE,
     VERIFIED,
 )
+from . import baseline
 from .fault_injector import SILENT
 
 EXPECTED = {
@@ -107,6 +108,17 @@ def score(
         reported_chunks=reported,
         located=None if damaged is None else damaged == reported,
     )
+
+
+def baseline_outcome(verdict: str, fault: dict[str, Any] | None) -> str | None:
+    """Compare a timestamp check with the truth, in the words used for L3."""
+    if fault and fault["simulated"]:
+        return None  # it happens during L3, after the timestamp checks have ended
+    if verdict == baseline.COULD_NOT_CHECK:
+        return INCONCLUSIVE
+    if fault:
+        return DETECTED if verdict == baseline.PROBLEM else MISSED
+    return FALSE_ALARM if verdict == baseline.PROBLEM else CORRECTLY_HEALTHY
 
 
 def _score_healthy(findings: list[dict[str, Any]], problems: list[dict[str, Any]]) -> Score:
