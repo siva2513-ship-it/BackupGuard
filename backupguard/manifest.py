@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -30,7 +31,7 @@ from filelock import FileLock
 
 from .hashing import Fingerprint
 from .status import MANIFEST_INVALID, MANIFEST_ROLLBACK, NOT_VERIFIED
-from .storage import atomic_write_json, long_path, retry_if_in_use
+from .storage import Store, atomic_write_json, long_path, retry_if_in_use
 
 
 MANIFEST_SCHEMA_VERSION = 1
@@ -951,6 +952,8 @@ class ManifestStore:
     pointer regression or concurrent overwrites.
     """
 
+    has_pointer = True  # latest.json, next to the manifests
+
     def __init__(
         self,
         manifest_dir: Path,
@@ -1018,15 +1021,7 @@ class ManifestStore:
 
             # Verify the complete existing chain, then the new manifest's
             # signature, identity, and chain position.
-            chain = self._load_chain(newest)
-            verify_manifest(
-                manifest,
-                self.keystore,
-                expected_dataset_id=self.dataset_id,
-                previous_manifest_hash=manifest_hash(chain[-1]) if chain else None,
-            )
-            for entry in manifest.files.values():
-                _validate_chunk_coverage(entry.size, entry.chunks, entry.max_size)
+            self._verify_next(manifest, self._load_chain(newest))
 
             if approved:
                 self._reject_regression(version, current)
@@ -1056,6 +1051,17 @@ class ManifestStore:
             self._reject_regression(manifest_version, current)
             manifest = self.read_manifest(manifest_version)
             self._write_pointer(manifest, key_b64, hmac_key_id)
+
+    def _verify_next(self, manifest: Manifest, chain: list[Manifest]) -> None:
+        """Raise unless ``manifest`` is valid and follows ``chain``."""
+        verify_manifest(
+            manifest,
+            self.keystore,
+            expected_dataset_id=self.dataset_id,
+            previous_manifest_hash=manifest_hash(chain[-1]) if chain else None,
+        )
+        for entry in manifest.files.values():
+            _validate_chunk_coverage(entry.size, entry.chunks, entry.max_size)
 
     def _reject_regression(self, version: int, current: int | None) -> None:
         if current is not None and version <= current:
@@ -1095,17 +1101,19 @@ class ManifestStore:
                 versions.append(int(match[1]))
         return sorted(versions)
 
+    def _read_bytes(self, version: int) -> bytes:
+        return retry_if_in_use(_manifest_path(self.manifest_dir, version).read_bytes)
+
     def _load_chain(self, version: int) -> list[Manifest]:
         """Load and verify every manifest up to ``version``."""
         chain: list[Manifest] = []
         for v in self._versions():
             if v > version:
                 break
-            path = _manifest_path(self.manifest_dir, v)
-            manifest = Manifest.from_dict(_loads_strict(retry_if_in_use(path.read_bytes)))
+            manifest = Manifest.from_dict(_loads_strict(self._read_bytes(v)))
             if manifest.manifest_version != v:
                 raise ManifestChainError(
-                    f"{path.name} contains manifest version {manifest.manifest_version}"
+                    f"v{v:06d}.json contains manifest version {manifest.manifest_version}"
                 )
             chain.append(manifest)
         verify_chain(chain, self.keystore, self.dataset_id)
@@ -1158,6 +1166,66 @@ class ManifestStore:
             return int(self.read_pointer()["latest_manifest_version"])
         except ManifestMissingPointer:
             return None
+
+
+class RemoteManifestStore(ManifestStore):
+    """Manifests kept as objects in a :class:`Store` such as S3.
+
+    Objects there can never be replaced, so there is no ``latest.json``. The
+    signed pointer in ``state/`` records the approved version (ARCHITECTURE.md
+    section 9.2).
+    """
+
+    has_pointer = False
+
+    def __init__(self, store: Store, folder: str, keystore: KeyStore, dataset_id: str) -> None:
+        self.store = store
+        self.manifest_dir = folder  # type: ignore[assignment]  # a prefix, not a local path
+        self.keystore = keystore
+        self.dataset_id = dataset_id
+        self._ids: dict[int, str] = {}  # version ID of each manifest object
+        self._read: dict[tuple[int, str], bytes] = {}
+
+    def publish(self, manifest: Manifest, hmac_key_id: str, approved: bool = False) -> None:
+        """Add a manifest. The store refuses it if the version already exists."""
+        manifest = Manifest.from_dict(manifest.to_dict())
+        version, chain = manifest.manifest_version, self.read_chain()
+        if chain and version <= chain[-1].manifest_version:
+            raise ManifestChainError(
+                f"Manifest version {version} is not above version {chain[-1].manifest_version}"
+            )
+        self._verify_next(manifest, chain)
+        with tempfile.TemporaryDirectory(prefix="backupguard-") as folder:
+            path = Path(folder, "manifest.json")
+            atomic_write_json(path, manifest.to_dict())
+            self.store.put(self._key(version), path)
+
+    def approve(self, manifest_version: int, hmac_key_id: str) -> None:
+        """Do nothing: only ``state/`` has a pointer."""
+
+    def read_chain(self) -> list[Manifest]:
+        return self._load_chain(max(self._versions(), default=0))
+
+    def read_pointer(self) -> dict[str, Any]:
+        raise ManifestMissingPointer("this store has no pointer")
+
+    def _key(self, version: int) -> str:
+        return f"{self.manifest_dir}/v{version:06d}.json"
+
+    def _versions(self) -> list[int]:
+        self._ids = {}
+        for obj in self.store.list(f"{self.manifest_dir}/"):
+            match = MANIFEST_FILE_PATTERN.fullmatch(obj.path.rpartition("/")[2])
+            if match and obj.path == self._key(int(match[1])):
+                self._ids[int(match[1])] = obj.version_id
+        return sorted(self._ids)
+
+    def _read_bytes(self, version: int) -> bytes:
+        # The chain is read several times in one run; download each part once.
+        wanted = version, self._ids[version]
+        if wanted not in self._read:
+            self._read[wanted] = b"".join(self.store.iter_blocks(self._key(version), wanted[1]))
+        return self._read[wanted]
 
 
 def manifest_hash(manifest: Manifest) -> str:

@@ -45,6 +45,7 @@ from .manifest import (
     ManifestError,
     ManifestRollback,
     ManifestStore,
+    RemoteManifestStore,
     build_manifest,
     manifest_hash,
 )
@@ -59,6 +60,7 @@ from .status import (
 from .storage import (
     InvalidObjectPath,
     LocalDirStore,
+    ObjectTooLarge,
     Store,
     StoreError,
     StoreObject,
@@ -66,10 +68,10 @@ from .storage import (
     atomic_write_json,
     is_link,
     long_path,
+    open_store,
 )
 
 STATE_DIR = "state"
-STORE_NAME = "local"
 COPY_ATTEMPTS = 3
 RETRY_DELAY = 0.2  # seconds
 
@@ -106,19 +108,19 @@ def report(status: str, message: str) -> None:
 
 
 def _backup(args: argparse.Namespace) -> int:
-    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", args.store):
-        raise BackupError(
-            f"store URLs are not supported yet, and S3 is not implemented: {args.store}"
-        )
+    is_url = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", args.store)
+    if is_url and not args.store.startswith("s3://"):
+        raise BackupError(f"this kind of store is not supported: {args.store}")
     source = Path(args.source).resolve()
-    store_path = Path(args.store).resolve()
+    location = args.store.rstrip("/") if is_url else str(Path(args.store).resolve())
     state_path = Path(STATE_DIR).resolve()
     dataset_id = args.dataset or _dataset_id_from_source(source)
     if not DATASET_ID_PATTERN.fullmatch(dataset_id):
         raise BackupError(f"invalid dataset id: {dataset_id!r}")
     if not source.is_dir():
         raise BackupError(f"source not a directory: {source}")
-    for name, path in (("store", store_path), ("state folder", state_path)):
+    folders = [("state folder", state_path)] + ([] if is_url else [("store", Path(location))])
+    for name, path in folders:
         if path.is_relative_to(source) or source.is_relative_to(path):
             raise BackupError(f"{name} and source must not contain each other: {path}")
 
@@ -126,22 +128,21 @@ def _backup(args: argparse.Namespace) -> int:
     lock.parent.mkdir(parents=True, exist_ok=True)
     try:
         with FileLock(str(lock), timeout=0):
-            return _backup_dataset(source, store_path, state_path, dataset_id, args.force_file)
+            return _backup_dataset(source, location, state_path, dataset_id, args.force_file)
     except Timeout as exc:
         raise BackupError(f"a backup of {dataset_id!r} is already running") from exc
 
 
 def _backup_dataset(
-    source: Path, store_path: Path, state_path: Path, dataset_id: str, force_file: str | None
+    source: Path, location: str, state_path: Path, dataset_id: str, force_file: str | None
 ) -> int:
     key_id, key_b64 = load_signing_key()
     keystore = KeyStore()
     keystore.add_key(key_id, key_b64)
 
     base = f"backups/{dataset_id}"
-    store = LocalDirStore(store_path)
+    store = open_store(location)
     state = ManifestStore(state_path / "manifests" / dataset_id, keystore, dataset_id)
-    published = ManifestStore(store_path / base / "manifests", keystore, dataset_id)
     record_path = state_path / "datasets" / f"{dataset_id}.json"
     record = read_record(record_path)
     if record and os.path.normcase(record["source"]) != os.path.normcase(source):
@@ -152,17 +153,20 @@ def _backup_dataset(
     info = store.info()
     if (record or state.read_chain()) and not info.reachable:
         # initialize() would turn an empty mount point into a new, empty store.
-        raise StoreUnreachable(f"the store of this dataset is not at {store_path}")
+        raise StoreUnreachable(f"the store of this dataset is not at {location}")
     if record and record["store_id"] != info.store_id:
-        raise StoreUnreachable(f"a different store is at {store_path}")
+        raise StoreUnreachable(
+            f"this dataset is backed up to {record['store']}, and a different store is at "
+            f"{location}. To back up to both, use another name with --dataset"
+        )
     info = store.initialize()
-    store.head(f"{base}/manifests/latest.json")  # refuses links before the folder is used
+    published = open_manifests(store, base, keystore, dataset_id)
 
     chain = _verified_chain(published, state, key_id)
     entries = chain[-1].files if chain else {}
     objects = {obj.path: obj for obj in store.list(f"{base}/data/")}
     version = _next_version(chain, objects, f"{base}/data/")
-    scan = _scan(source)
+    scan = scan_source(source)
 
     force = _check_force_file(force_file, scan, entries)
     fingerprints: dict[str, Fingerprint] = {}
@@ -221,7 +225,7 @@ def _backup_dataset(
                 replica = _store_file(store, f"{base}/data/v{version:06d}/{rel_path}", staged, fp)
             except _FileProblem as exc:
                 problem = exc
-            except InvalidObjectPath as exc:
+            except (InvalidObjectPath, ObjectTooLarge) as exc:
                 problem = _FileProblem(exc.status, str(exc))
             else:
                 fingerprints[rel_path] = fp
@@ -249,7 +253,7 @@ def _backup_dataset(
     published.publish(manifest, key_id, approved=True)
     state.publish(manifest, key_id, approved=True)
     # The drive letter of a store can change, so its path is kept up to date.
-    current = {"source": str(source), "store": str(store_path), "store_id": info.store_id}
+    current = {"source": str(source), "store": location, "store_id": info.store_id}
     if record != current:
         atomic_write_json(record_path, current)
 
@@ -265,6 +269,17 @@ def _backup_dataset(
 # ---------------------------------------------------------------------------
 # Trust and version number
 # ---------------------------------------------------------------------------
+
+
+def open_manifests(
+    store: Store, base: str, keystore: KeyStore, dataset_id: str
+) -> ManifestStore:
+    """Return the manifests kept in ``store``."""
+    folder = f"{base}/manifests"
+    if isinstance(store, LocalDirStore):
+        store.head(f"{folder}/latest.json")  # refuses links before the folder is used
+        return ManifestStore(store.root / folder, keystore, dataset_id)
+    return RemoteManifestStore(store, folder, keystore, dataset_id)
 
 
 def read_record(path: Path) -> dict[str, str] | None:
@@ -296,6 +311,8 @@ def _verified_chain(published: ManifestStore, state: ManifestStore, key_id: str)
         published.approve(chain[-1].manifest_version, key_id)
     for m in chain[len(known) :]:
         state.publish(m, key_id, approved=True)
+    if known and state.latest_approved_version() != chain[-1].manifest_version:
+        state.approve(chain[-1].manifest_version, key_id)  # interrupted before its pointer
     return chain
 
 
@@ -305,7 +322,7 @@ def check_trust(
     """Compare the store's manifests with ``state/`` without writing anything.
 
     Returns the store's manifests, the local ones, and the version the store's
-    pointer names. Raises :class:`ManifestError` if they cannot be trusted.
+    pointer approves. Raises :class:`ManifestError` if they cannot be trusted.
     """
     chain = published.read_chain()
     known = state.read_chain()
@@ -317,10 +334,22 @@ def check_trust(
     check_pointer(published, chain)
     check_pointer(state, chain)
 
+    # An interruption leaves the pointer in state/ at most one version behind.
+    local = state.latest_approved_version()
+    if len(known) > 1 and (local is None or local < known[-2].manifest_version):
+        raise ManifestRollback(f"latest.json is missing or too old in {state.manifest_dir}")
+
     # state/ is only written after the store's pointer, so that pointer can
     # never be older than state/ unless an old one was put back.
-    pointed = published.latest_approved_version()
-    if known and (pointed is None or pointed < known[-1].manifest_version):
+    if published.has_pointer:
+        pointed = published.latest_approved_version()
+    elif known:  # the pointer in state/ approves versions of this store
+        pointed = local
+    else:
+        pointed = chain[-1].manifest_version if chain else None
+    if published.has_pointer and known and (
+        pointed is None or pointed < known[-1].manifest_version
+    ):
         raise ManifestRollback("the store's latest.json is missing or older than the local record")
     return chain, known, pointed
 
@@ -350,7 +379,7 @@ def _next_version(chain: list[Manifest], objects: dict[str, StoreObject], data: 
 # ---------------------------------------------------------------------------
 
 
-def _scan(source: Path) -> Scan:
+def scan_source(source: Path) -> Scan:
     """List every file in ``source`` without following links."""
     scan = Scan()
 
@@ -471,12 +500,12 @@ def _store_file(store: Store, key: str, staged: Path, fp: Fingerprint) -> dict[s
     """Copy ``staged`` to the store, read it back and return its replica record."""
     stored = store.put(key, staged)
     digest = hashlib.sha256()
-    for offset in range(0, stored.size, BLOCK_SIZE):
-        digest.update(store.get_range(key, offset, BLOCK_SIZE))
+    for block in store.iter_blocks(key, stored.version_id):
+        digest.update(block)
     if store.head(key) != stored or stored.size != fp.size or digest.hexdigest() != fp.sha256:
         raise StoreError(f"commit check failed: the stored copy differs: {key}")
     return {
-        "store": STORE_NAME,
+        "store": store.kind,
         "key": key,
         "version_id": stored.version_id,
         "size": stored.size,

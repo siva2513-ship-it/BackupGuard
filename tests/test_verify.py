@@ -10,14 +10,16 @@ import random
 import re
 import shlex
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import backupguard.backup as backup_module
 import backupguard.verify as verify_module
 from backupguard.cli import main
-from backupguard.manifest import KeyStore, ManifestStore
+from backupguard.manifest import KeyStore, ManifestStore, build_manifest, manifest_hash
 from backupguard.storage import LocalDirStore, StoreError, StorePermissionDenied, StoreUnreachable
 
 KEY_B64 = base64.b64encode(b"a" * 32).decode()
@@ -201,7 +203,9 @@ def test_silently_damaged_original_is_reported(env):
 
 def test_edited_original(env):
     (env.source / "a.txt").write_bytes(b"edited")
-    assert env.verify()[0] == 0  # the backup itself is intact
+    code, out = env.verify()
+    assert code == 1 and "OUTDATED: a.txt" in out
+    assert "Stored copies:   INTACT" in out and "Source coverage: INCOMPLETE" in out
     damage(env.data / "a.txt")
     code, out = env.verify()
     assert code == 1 and "edited after this backup" in out and "--force-file" not in out
@@ -229,6 +233,135 @@ def test_last_intact_time_comes_from_earlier_checks(env):
     assert f"last intact: {started}" in env.verify()[1]
 
 
+# ------------------------------------------------------------------ coverage
+
+
+def test_new_source_file_is_unprotected(env):
+    (env.source / "sub").mkdir()
+    (env.source / "sub/new.txt").write_bytes(b"new")
+    code, out = env.verify()
+    assert code == 1 and "UNPROTECTED: sub/new.txt" in out
+    assert "Stored copies:   INTACT" in out and "Source coverage: INCOMPLETE" in out
+    assert env.backup() == 0
+    code, out = env.verify()
+    assert code == 0 and "Source coverage: COMPLETE" in out
+
+
+def test_deleted_source_file_is_information(env):
+    (env.source / "a.txt").unlink()
+    code, out = env.verify()
+    assert code == 0 and "SOURCE_DELETED: a.txt" in out
+
+
+def test_new_time_with_the_same_content_is_not_outdated(env):
+    os.utime(env.source / "a.txt", ns=(10**18, 10**18))
+    assert env.verify()[0] == 0
+
+
+def test_missing_source_folder_reports_no_deletions(env):
+    shutil.rmtree(env.source)
+    code, out = env.verify()
+    assert code == 0 and "SOURCE_DELETED" not in out
+    assert "Source coverage: NOT FULLY COMPARED" in out
+
+
+def test_unreadable_source_file_and_folder(env, monkeypatch):
+    (env.source / "sub").mkdir()
+    real_hash, real_scan = verify_module.sha256_file, verify_module.scan_source
+
+    def sha256_file(path):
+        if path.name == "a.txt":
+            raise PermissionError("in use")
+        return real_hash(path)
+
+    def scan_source(source):
+        scan = real_scan(source)
+        scan.unreadable.append("sub")
+        return scan
+
+    monkeypatch.setattr(verify_module, "sha256_file", sha256_file)
+    monkeypatch.setattr(verify_module, "scan_source", scan_source)
+    code, out = env.verify()
+    assert code == 2
+    assert "NOT_VERIFIED: a.txt: the original could not be read" in out
+    assert "PERMISSION_DENIED: sub" in out
+    assert "Stored copies:   INTACT" in out
+    assert "Source coverage: NOT FULLY COMPARED" in out
+
+
+def test_files_no_manifest_mentions_are_orphaned(env):
+    extra = env.root / "data/v000007/left.txt"
+    extra.parent.mkdir()
+    extra.write_bytes(b"x")
+    code, out = env.verify()
+    assert code == 0 and "ORPHANED: backups/ds/data/v000007/left.txt" in out
+
+
+def test_older_versions_are_not_orphaned(env):
+    (env.source / "a.txt").write_bytes(b"new")
+    env.backup()
+    assert "ORPHANED" not in env.verify()[1]
+
+
+def test_missing_copy_is_not_complete_coverage(env):
+    assert "COMPLETE (3 of 3 source files" in env.verify()[1]
+    (env.data / "a.txt").unlink()
+    assert "Source coverage: INCOMPLETE (2 of 3 source files" in env.verify()[1]
+
+
+def _change_source_after_hashing(env, monkeypatch, times: int) -> None:
+    real, calls = verify_module.sha256_file, []
+
+    def sha256_file(path):
+        digest = real(path)
+        if path.name == "a.txt" and len(calls) < times:
+            calls.append(1)
+            os.utime(env.source / "a.txt", ns=(10**9 * len(calls),) * 2)
+        return digest
+
+    monkeypatch.setattr(verify_module, "sha256_file", sha256_file)
+
+
+def test_source_that_keeps_changing_is_unstable(env, monkeypatch):
+    _change_source_after_hashing(env, monkeypatch, 99)
+    code, out = env.verify()
+    assert code == 2 and "UNSTABLE_FILE: a.txt: the original kept changing" in out
+    assert "NOT FULLY COMPARED (2 of 3" in out
+
+
+def test_source_that_changes_once_is_read_again(env, monkeypatch):
+    _change_source_after_hashing(env, monkeypatch, 1)
+    assert env.verify()[0] == 0
+
+
+def test_unstable_source_is_never_offered_as_the_repair(env, monkeypatch):
+    damage(env.data / "a.txt")
+    _change_source_after_hashing(env, monkeypatch, 99)
+    assert "--force-file" not in env.verify()[1]
+
+
+def test_strict_needs_the_source(env, capsys):
+    strict = ["verify", "ds", "--level", "L3", "--strict"]
+    assert main(strict) == 0
+    shutil.rmtree(env.source)
+    assert main(strict) == 2
+    assert env.verify()[0] == 0
+    damage(env.data / "a.txt")
+    assert main(strict) == 1
+
+
+def test_audit_record_identifies_the_checked_copy(env):
+    env.verify()
+    audit = json.loads(sorted((env.work / "state/audits/ds").glob("*"))[-1].read_text())
+    assert (audit["source_compared"], audit["source_files"]) == (True, 3)
+    assert audit["source_files_protected"] == audit["files_verified"] == 3
+    assert audit["store_id"] == LocalDirStore(env.store).store_id
+    (finding,) = [f for f in audit["findings"] if f["file"] == "a.txt"]
+    replica = env.manifest().files["a.txt"].replicas[0]
+    assert finding["key"] == replica["key"] and finding["bytes_read"] == 3
+    assert finding["expected_version_id"] == finding["observed_version_id"] == replica["version_id"]
+
+
 # ------------------------------------------------------------------ could not check
 
 
@@ -248,14 +381,14 @@ def test_another_store_at_the_same_path(env):
 
 def test_store_disconnected_during_the_check(env, monkeypatch):
     damage(env.data / "a.txt")
-    real = LocalDirStore.get_range
+    real = LocalDirStore.iter_blocks
 
-    def get_range(self, key, offset, length):
+    def iter_blocks(self, key, version_id):
         if key.endswith("big.bin"):
             raise StoreUnreachable("unplugged")
-        return real(self, key, offset, length)
+        yield from real(self, key, version_id)
 
-    monkeypatch.setattr(LocalDirStore, "get_range", get_range)
+    monkeypatch.setattr(LocalDirStore, "iter_blocks", iter_blocks)
     code, out = env.verify()
     assert code == 1  # the damage found before that is still reported
     assert "UNREACHABLE: backup records: unplugged; 2 of 3 files were not checked" in out
@@ -276,15 +409,15 @@ def test_store_disconnected_while_reading_manifests(env, monkeypatch):
 
 def _fail_reads(monkeypatch, make_error, times: int = 99) -> list[int]:
     calls: list[int] = []
-    real = LocalDirStore.get_range
+    real = LocalDirStore.iter_blocks
 
-    def get_range(self, key, offset, length):
+    def iter_blocks(self, key, version_id):
         if key.endswith("a.txt") and len(calls) < times:
             calls.append(1)
             raise make_error()
-        return real(self, key, offset, length)
+        yield from real(self, key, version_id)
 
-    monkeypatch.setattr(LocalDirStore, "get_range", get_range)
+    monkeypatch.setattr(LocalDirStore, "iter_blocks", iter_blocks)
     return calls
 
 
@@ -315,16 +448,15 @@ def test_short_interruption_is_retried(env, monkeypatch):
 
 
 def test_copy_changing_while_it_is_read(env, monkeypatch):
-    real = LocalDirStore.get_range
+    real = LocalDirStore.iter_blocks
 
-    def get_range(self, key, offset, length):
-        data = real(self, key, offset, length)
+    def iter_blocks(self, key, version_id):
+        yield from real(self, key, version_id)
         if key.endswith("a.txt"):
             with open(env.data / "a.txt", "ab") as fh:
                 fh.write(b"x")
-        return data
 
-    monkeypatch.setattr(LocalDirStore, "get_range", get_range)
+    monkeypatch.setattr(LocalDirStore, "iter_blocks", iter_blocks)
     assert env.verify()[0] == 2
     assert env.status("a.txt") == ["UNSTABLE_FILE"]
 
@@ -362,6 +494,40 @@ def test_store_rolled_back_to_an_older_backup(env):
     assert code == 3 and "MANIFEST_ROLLBACK" in out
 
 
+def _local_pointer_put_back(env, backups: int) -> None:
+    pointer = env.work / "state/manifests/ds/latest.json"
+    old = pointer.read_bytes()
+    for _ in range(backups):
+        env.backup()
+    pointer.write_bytes(old)
+
+
+def test_local_pointer_one_version_behind_is_repaired(env):
+    _local_pointer_put_back(env, 1)  # what an interrupted backup leaves
+    assert env.verify()[0] == 0
+    assert env.backup() == 0
+    pointer = json.loads((env.work / "state/manifests/ds/latest.json").read_text())
+    assert pointer["latest_manifest_version"] == 3
+
+
+def test_local_pointer_is_repaired_before_the_next_backup_starts(env, monkeypatch):
+    """Two interruptions in a row must not look like a rollback."""
+    _local_pointer_put_back(env, 1)
+    with monkeypatch.context() as m:
+        m.setattr(backup_module, "build_manifest", lambda **kwargs: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            env.backup()
+    pointer = json.loads((env.work / "state/manifests/ds/latest.json").read_text())
+    assert pointer["latest_manifest_version"] == 2
+
+
+def test_local_pointer_far_behind_is_a_rollback(env):
+    _local_pointer_put_back(env, 2)
+    code, out = env.verify()
+    assert code == 3 and "MANIFEST_ROLLBACK" in out
+    assert env.backup() == 3
+
+
 def test_no_good_manifest_stops_the_check(env):
     for folder in (env.root / "manifests", env.work / "state/manifests/ds"):
         (folder / "v000001.json").write_text("{}")
@@ -369,7 +535,52 @@ def test_no_good_manifest_stops_the_check(env):
     assert [f["file"] for f in env.findings()] == [None]
 
 
-def test_backup_interrupted_after_publishing_is_checked_and_not_changed(env, monkeypatch):
+def _publish(env, version: int, fingerprints: dict, approved: bool) -> None:
+    keystore = KeyStore()
+    keystore.add_key("k1", KEY_B64)
+    store = ManifestStore(env.root / "manifests", keystore, "ds")
+    previous = store.read_latest_manifest()
+    manifest = build_manifest(
+        dataset_id="ds", manifest_version=version, hmac_key_id="k1", keystore=keystore,
+        previous_manifest_hash=manifest_hash(previous), fingerprints=fingerprints,
+        replicas={path: list(previous.files[path].replicas) for path in fingerprints},
+    )
+    store.publish(manifest, "k1", approved=approved)
+
+
+def test_unapproved_manifest_never_hides_a_missing_file(env):
+    _publish(env, 2, {}, approved=False)
+    (env.data / "a.txt").unlink()
+    code, out = env.verify()
+    assert code == 1 and "MISSING: a.txt" in out
+    assert "version 2 was interrupted before it was approved, so version 1 was checked" in out
+
+
+def test_signed_chunk_hashes_must_match_too(env):
+    entry = env.manifest().files["a.txt"]
+    fp = backup_module._entry_to_fingerprint(entry)
+    wrong = replace(fp, chunks=[replace(fp.chunks[0], sha256="0" * 64)])
+    _publish(env, 2, {"a.txt": wrong}, approved=True)
+    code, out = env.verify()
+    assert code == 3 and "MANIFEST_INVALID: a.txt" in out
+
+
+def test_first_backup_interrupted_before_approval(env):
+    (env.root / "manifests/latest.json").unlink()
+    shutil.rmtree(env.work / "state/manifests")
+    code, out = env.verify()
+    assert code == 2 and "first backup was interrupted" in out
+
+
+def test_last_intact_time_is_for_the_same_copy(env):
+    env.verify()
+    (env.source / "a.txt").write_bytes(b"new")
+    env.backup()
+    damage(env.root / "data/v000002/a.txt")
+    assert "no earlier check found it intact" in env.verify()[1]
+
+
+def test_backup_interrupted_after_publishing_is_reported_and_not_changed(env, monkeypatch):
     (env.source / "a.txt").write_bytes(b"new")
     real = ManifestStore.publish
 
@@ -384,7 +595,7 @@ def test_backup_interrupted_after_publishing_is_checked_and_not_changed(env, mon
             env.backup()
     before = snapshot(env.store)
     code, out = env.verify()
-    assert code == 0 and "version 2" in out
+    assert code == 0 and "version 2" in out  # the store's own pointer approves it
     assert snapshot(env.store) == before
 
 

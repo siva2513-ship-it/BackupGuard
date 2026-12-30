@@ -648,7 +648,7 @@ def test_silently_changed_source_does_not_replace_the_backup(env, capsys):
 
 
 def test_store_damaged_while_writing_is_not_signed(env, monkeypatch, capsys):
-    monkeypatch.setattr(LocalDirStore, "get_range", lambda self, key, offset, length: b"bad")
+    monkeypatch.setattr(LocalDirStore, "iter_blocks", lambda self, key, version_id: [b"bad"])
     assert env.run() == 2
     assert "commit check failed" in capsys.readouterr().err
     assert not (env.root / "manifests/latest.json").exists()
@@ -754,7 +754,7 @@ def test_unreadable_env_file_is_reported(env, monkeypatch, capsys):
 
 def test_s3_store_is_not_mistaken_for_a_folder(env, capsys):
     assert run_backup(_make_args(env.source, "s3://bucket/prefix")) == 2
-    assert "not implemented" in capsys.readouterr().err
+    assert "no usable AWS credentials" in capsys.readouterr().err
 
 
 def test_unchanged_files_are_not_read(env, monkeypatch):
@@ -930,14 +930,13 @@ def test_forced_file_changed_after_the_check_is_not_copied(env, monkeypatch, cap
 
 
 def test_stored_copy_changed_after_reading_back_is_not_signed(env, monkeypatch, capsys):
-    real_read = LocalDirStore.get_range
+    real_read = LocalDirStore.iter_blocks
 
-    def read_then_change(self, key, offset, length):
-        data = real_read(self, key, offset, length)
+    def read_then_change(self, key, version_id):
+        yield from real_read(self, key, version_id)
         (env.store / key).write_bytes(b"changed")
-        return data
 
-    monkeypatch.setattr(LocalDirStore, "get_range", read_then_change)
+    monkeypatch.setattr(LocalDirStore, "iter_blocks", read_then_change)
     assert env.run() == 2
     assert "commit check failed" in capsys.readouterr().err
     assert not (env.root / "manifests/latest.json").exists()
@@ -956,14 +955,14 @@ def test_link_inside_the_store_is_refused(env, tmp_path: Path, capsys, folder: s
 
 def test_second_backup_of_a_dataset_at_the_same_time_is_refused(env, monkeypatch, capsys):
     codes = []
-    real_scan = backup_module._scan
+    real_scan = backup_module.scan_source
 
     def scan_during_another_run(source):
-        monkeypatch.setattr(backup_module, "_scan", real_scan)
+        monkeypatch.setattr(backup_module, "scan_source", real_scan)
         codes.append(env.run())
         return real_scan(source)
 
-    monkeypatch.setattr(backup_module, "_scan", scan_during_another_run)
+    monkeypatch.setattr(backup_module, "scan_source", scan_during_another_run)
     assert env.run() == 0
     assert codes == [2]
     assert "already running" in capsys.readouterr().err
@@ -976,14 +975,14 @@ def test_summary_does_not_claim_unchanged_files_were_checked(env, capsys):
 
 
 def test_file_removed_after_the_scan_does_not_stop_the_backup(env, monkeypatch, capsys):
-    real_scan = backup_module._scan
+    real_scan = backup_module.scan_source
 
     def scan_then_remove(source):
         scan = real_scan(source)
         (env.source / "a.txt").unlink()
         return scan
 
-    monkeypatch.setattr(backup_module, "_scan", scan_then_remove)
+    monkeypatch.setattr(backup_module, "scan_source", scan_then_remove)
     assert env.run() == 1
     assert "UNSTABLE_FILE: a.txt" in capsys.readouterr().err
     assert list(env.latest().files) == ["b.txt"]
@@ -999,4 +998,4 @@ def test_file_removed_during_the_scan_is_skipped(env, monkeypatch):
         return result
 
     monkeypatch.setattr(backup_module, "is_link", is_link)
-    assert list(backup_module._scan(env.source).files) == ["b.txt"]
+    assert list(backup_module.scan_source(env.source).files) == ["b.txt"]

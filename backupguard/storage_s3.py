@@ -11,6 +11,7 @@ Requirements:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
@@ -31,8 +33,10 @@ from botocore.exceptions import (
 )
 
 from .storage import (
+    BLOCK_SIZE,
     InvalidObjectPath,
     ObjectNotFound,
+    ObjectTooLarge,
     SourceReadError,
     Store,
     StoreError,
@@ -44,6 +48,7 @@ from .storage import (
 )
 
 MAX_KEY_BYTES = 1024  # S3 limit
+MAX_UPLOAD_BYTES = 5 * 1024**3  # S3 limit for one request
 
 _BAD_CREDENTIALS = {"AccessDenied", "ExpiredToken", "InvalidToken", "InvalidAccessKeyId"}
 _UNAVAILABLE = {"NoSuchBucket", "RequestTimeout", "SlowDown", "Throttling"}
@@ -62,10 +67,17 @@ class S3Store(Store):
                 manifests/v000003.json          # signed manifests
     """
 
+    kind = "s3"
+    keeps_versions = True
+
     def __init__(self, bucket: str, prefix: str = "") -> None:
         self.bucket = bucket
         self.prefix = prefix.strip("/")
-        self._s3 = boto3.client("s3")
+        with self._translate_errors(bucket):
+            # The SDK would stop at the first bad checksum. BackupGuard compares
+            # its own hashes instead, so it can name the damaged part.
+            self._s3 = boto3.client("s3", config=Config(response_checksum_validation="when_required"))
+        self._versioning_checked = False
         self._store_id: Optional[str] = None
 
     @property
@@ -78,6 +90,14 @@ class S3Store(Store):
         return self._store_id
 
     # ------------------------------------------------------------------ Store API
+
+    def initialize(self) -> StoreInfo:
+        """Check that the bucket exists and keeps old versions."""
+        info = self.info()
+        if not info.reachable:
+            raise StoreUnreachable(f"S3 bucket not available: {self.bucket}")
+        self._require_versioning()
+        return info
 
     def info(self) -> StoreInfo:
         """Return store identification and reachability."""
@@ -99,7 +119,7 @@ class S3Store(Store):
 
         Never overwrites an existing object: if the target already exists,
         raise StoreError. The caller must choose a new versioned path. One
-        request can upload at most 5 GiB; S3 refuses larger files.
+        request can upload at most 5 GiB.
         """
         key = self._object_key(relative_path)
         self._require_versioning()
@@ -110,6 +130,8 @@ class S3Store(Store):
         try:
             with open(long_path(Path(local_file)), "rb") as fh:
                 size = os.fstat(fh.fileno()).st_size
+                if size > MAX_UPLOAD_BYTES:
+                    raise ObjectTooLarge(f"larger than 5 GiB, the limit for S3: {relative_path}")
                 with self._translate_errors(relative_path):
                     response = self._s3.put_object(
                         Bucket=self.bucket,
@@ -185,6 +207,13 @@ class S3Store(Store):
                 return b""  # starts past the end, as when reading a local file
             raise
 
+    def iter_blocks(self, relative_path: str, version_id: str) -> Iterator[bytes]:
+        key = self._object_key(relative_path)
+        with self._translate_errors(relative_path):
+            response = self._s3.get_object(Bucket=self.bucket, Key=key, VersionId=version_id)
+            with contextlib.closing(response["Body"]) as body:
+                yield from body.iter_chunks(BLOCK_SIZE)
+
     def get(self, relative_path: str, version_id: Optional[str] = None) -> bytes:
         """Read the entire object (for restore).
 
@@ -249,7 +278,9 @@ class S3Store(Store):
         return key
 
     def _require_versioning(self) -> None:
-        """Verify S3 bucket versioning is enabled."""
+        """Verify S3 bucket versioning is enabled, once per store object."""
+        if self._versioning_checked:
+            return
         with self._translate_errors(self.bucket):
             versioning = self._s3.get_bucket_versioning(Bucket=self.bucket)
         if versioning.get("Status") != "Enabled":
@@ -257,3 +288,4 @@ class S3Store(Store):
                 f"S3 bucket {self.bucket} does not have versioning enabled. "
                 "BackupGuard requires versioned buckets for data safety."
             )
+        self._versioning_checked = True

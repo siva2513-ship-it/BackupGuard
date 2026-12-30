@@ -75,6 +75,10 @@ class Finding:
     chunk_id: Optional[str] = None
     byte_range: Optional[str] = None
     bytes_read: int = 0
+    # Which stored copy was checked
+    key: Optional[str] = None
+    expected_version_id: Optional[str] = None
+    observed_version_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         # A misspelled status would belong to no group and look like no problem.

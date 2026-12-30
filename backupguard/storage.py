@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterator, Optional, TypeVar
 from .status import MISSING, NOT_VERIFIED, PERMISSION_DENIED, UNREACHABLE
 
 
+BLOCK_SIZE = 1024 * 1024
 MARKER_FILE = ".backupguard-store.json"
 TEMP_PREFIX = ".backupguard-tmp-"  # unfinished writes; never listed as objects
 
@@ -162,6 +163,10 @@ class InvalidObjectPath(StoreError, ValueError):
     """The path is empty, reserved, or points outside the store."""
 
 
+class ObjectTooLarge(StoreError):
+    """The store cannot hold a file of this size."""
+
+
 class SourceReadError(StoreError):
     """The local file being uploaded could not be read."""
 
@@ -172,6 +177,13 @@ class Store(ABC):
     Implementations must never overwrite or delete an existing object
     (SYS-04). Version numbers are never reused.
     """
+
+    kind: str  # "local" or "s3"
+    keeps_versions = False  # True if a replaced object can still be read
+
+    @abstractmethod
+    def initialize(self) -> StoreInfo:
+        """Prepare the store for writing, or raise if it cannot be used."""
 
     @abstractmethod
     def info(self) -> StoreInfo:
@@ -202,8 +214,28 @@ class Store(ABC):
         """Read a byte range from ``relative_path`` (for L2 audits)."""
 
     @abstractmethod
+    def iter_blocks(self, relative_path: str, version_id: str) -> Iterator[bytes]:
+        """Read the entire object once, in blocks (for the L3 check).
+
+        S3 reads exactly ``version_id``. A local store keeps no old versions,
+        so callers must compare :meth:`head` before and after reading.
+        """
+
+    @abstractmethod
     def get(self, relative_path: str) -> bytes:
         """Read the entire object (for restore)."""
+
+
+def open_store(location: str) -> Store:
+    """Return the store at a local path or ``s3://bucket/prefix``."""
+    if not location.startswith("s3://"):
+        return LocalDirStore(location)
+    from .storage_s3 import S3Store  # boto3 is slow to load and only needed here
+
+    bucket, _, prefix = location[len("s3://") :].partition("/")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+        raise StoreError(f"invalid S3 location, expected s3://bucket/prefix: {location}")
+    return S3Store(bucket, prefix)
 
 
 class LocalDirStore(Store):
@@ -216,6 +248,8 @@ class LocalDirStore(Store):
                 data/v000003/{rel_path}   # versioned objects
                 manifests/v000003.json
     """
+
+    kind = "local"
 
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root)
@@ -395,7 +429,7 @@ class LocalDirStore(Store):
                     with os.fdopen(fd, "wb") as tmp:
                         while True:
                             try:
-                                block = src.read(1024 * 1024)  # 1 MiB blocks
+                                block = src.read(BLOCK_SIZE)
                             except OSError as exc:
                                 raise SourceReadError(
                                     f"cannot read source {local_file}: {exc}"
@@ -477,6 +511,15 @@ class LocalDirStore(Store):
             with open(target, "rb") as fh:
                 fh.seek(offset)
                 return fh.read(length)
+
+    def iter_blocks(self, relative_path: str, version_id: str) -> Iterator[bytes]:
+        target = self._object_path(relative_path)
+        with self._access(relative_path):
+            self._reject_links(target)
+            self._require_file(target, relative_path)
+            with open(target, "rb") as fh:
+                while block := fh.read(BLOCK_SIZE):
+                    yield block
 
     def get(self, relative_path: str) -> bytes:
         target = self._object_path(relative_path)

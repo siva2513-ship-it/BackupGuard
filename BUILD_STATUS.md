@@ -10,9 +10,9 @@ Snapshot of what is implemented as of this commit.
 | Hours 2-3: Storage interface (`LocalDirStore`) | Done | `backupguard/storage.py` |
 | Hour 4: SHA-256 + FastCDC chunking | Done | `backupguard/hashing.py` |
 | Hours 5–6: Manifest, HMAC signing, pointer | Done | `backupguard/manifest.py` |
-| Hours 7–8: Backup command | Done (local store) | `backupguard/backup.py` |
-| Hour 9: `S3Store` | Partial: store done, `backup` not connected to it | `backupguard/storage_s3.py` |
-| Hour 11: L3 deep verify | Partial: L3 done on a local store, restore not built | `backupguard/verify.py` |
+| Hours 7–8: Backup command | Done (local folder or S3) | `backupguard/backup.py` |
+| Hour 9: `S3Store` | Done | `backupguard/storage_s3.py` |
+| Hour 11: L3 deep verify | Partial: L3 done for local folders and S3, restore not built | `backupguard/verify.py` |
 
 ### `backupguard/storage.py`
 - Abstract `Store` interface (put, head, list, get, get_range, info)
@@ -28,6 +28,7 @@ Snapshot of what is implemented as of this commit.
 
 ### `backupguard/storage_s3.py`
 - `S3Store`: same interface and path rules as `LocalDirStore`; the bucket must have versioning enabled
+- `backup SOURCE s3://BUCKET` stores data and manifests there. S3 has no `latest.json`, because objects are never replaced; the signed pointer in `state/` records the approved version
 - Uploads are streamed with a SHA-256 checksum and `IfNoneMatch="*"`, so S3 refuses to overwrite; at most 5 GiB per file
 - Timeouts and missing buckets are `UNREACHABLE`; refused or missing credentials are `PERMISSION_DENIED`
 - Credentials come from the standard AWS locations (`~/.aws/credentials`), never from the project
@@ -88,6 +89,14 @@ Snapshot of what is implemented as of this commit.
 
 ### `backupguard/verify.py` (FR-07)
 - `python -m backupguard verify DATASET --level L3` reads every stored file and names damaged chunks and byte ranges
+- Compares source, manifest and store: `UNPROTECTED`, `OUTDATED`, `SOURCE_DELETED` and `ORPHANED` are reported too, and the result separates "stored copies" from "source coverage"
+- Checks the approved manifest; a newer one left by an interrupted backup is reported, never used silently
+- Shows how many source files have an intact, up-to-date copy; `--strict` exits with 2 if the source is not available
+- On S3, a replaced or deleted object is reported with whether the recorded version can still be recovered
+- `VERIFIED` needs the whole-file hash and every chunk hash to match
+- On S3, each file is one streamed download of a fixed object version
+- Run on a real bucket on 2026-12-30: two backups and five L3 checks of 4 to 5 small files gave the expected results. The bit flip there was made in the downloaded data, because the IAM policy blocks changing stored objects
+- Checked by hand on the same day with real changes made in the AWS console: a replaced object was `CONTENT_MISMATCH`, a deleted one `MISSING`, a new source file `UNPROTECTED`, and the untouched file `VERIFIED`
 - Uses the local manifest copy if the store's copy is damaged or rolled back, and reports it
 - Re-hashes the source, so a silently damaged original is reported and never suggested as the repair
 - Never deletes or repairs: for a healthy original it prints the `backup --force-file` command that stores a fresh copy
@@ -106,11 +115,12 @@ Snapshot of what is implemented as of this commit.
 | `tests/test_hashing.py` | 83 | Passing |
 | `tests/test_manifest.py` | 113 | Passing |
 | `tests/test_status.py` | 21 | Passing |
-| `tests/test_storage.py` | 67 | Passing |
+| `tests/test_storage.py` | 69 | Passing |
 | `tests/test_backup.py` | 71 | Passing |
 | `tests/test_storage_s3.py` | 44 | Passing (`moto`) |
-| `tests/test_verify.py` | 33 | Passing |
-| **Total** | **436** | **All passing** |
+| `tests/test_verify.py` | 53 | Passing |
+| `tests/test_s3_end_to_end.py` | 24 | Passing (`moto`) |
+| **Total** | **482** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 
@@ -199,7 +209,7 @@ FastCDC on seeded random data (`python benchmark_chunking.py --seed 42`), one fi
 
 - `register` command: `backup` takes the source and store paths each time
 - Warning when the store is on the same drive as the source
-- Backing up to S3 (hour 9): `backup` does not use `S3Store` yet, and manifests are only written to local folders. The full real-S3 smoke test (backup, L1, L2, L3, restore) is still to do
+- The rest of the real-S3 smoke test: L1, L2 and restore (backup and L3 are done)
 - L1 classifier (hour 10)
 - Restore test and cold restore (hour 11)
 - L2 rotating audit and escalation (hour 12)

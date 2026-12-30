@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification level (default: L1)",
     )
 
+    p_verify.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with 2 if the source is not available to compare",
+    )
+
     p_restore = sub.add_parser("restore", help="Restore to an empty directory")
     p_restore.add_argument("dataset", help="Dataset id")
     p_restore.add_argument("target", help="Restore target (must be empty or not exist)")

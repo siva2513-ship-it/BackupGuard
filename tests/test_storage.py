@@ -140,6 +140,7 @@ OPERATIONS = {
     "list": lambda s, src: s.list(),
     "get": lambda s, src: s.get("data/file.txt"),
     "get_range": lambda s, src: s.get_range("data/file.txt", 0, 1),
+    "iter_blocks": lambda s, src: list(s.iter_blocks("data/file.txt", "1")),
     "put": lambda s, src: s.put("data/new.txt", src),
 }
 
@@ -366,6 +367,7 @@ def test_links_inside_the_store_are_never_followed(filled: LocalDirStore, tmp_pa
         lambda: filled.head("data/link/secret.txt"),
         lambda: filled.get("data/link/secret.txt"),
         lambda: filled.get_range("data/link/secret.txt", 0, 1),
+        lambda: list(filled.iter_blocks("data/link/secret.txt", "1")),
         lambda: filled.list("data/"),
         lambda: filled.list("data/link/"),
     ):
@@ -379,7 +381,8 @@ def test_publishing_never_replaces_a_file_created_meanwhile(tmp_path: Path):
     from backupguard.storage import rename_without_replacing
 
     staged, target = tmp_path / "staged", tmp_path / "target"
-    for portable in (True, False):
+    # os.rename itself only refuses an existing target on Windows.
+    for portable in (True, False) if os.name == "nt" else (True,):
         staged.write_bytes(b"loser")
         target.write_bytes(b"winner")
         with pytest.raises(FileExistsError):
