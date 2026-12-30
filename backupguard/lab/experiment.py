@@ -18,8 +18,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from ..status import VERIFIED
+from ..manifest import Manifest
+from ..status import TRUST_FAILURE, VERIFIED
 from ..storage import atomic_write_json
+from . import baseline
 from . import verification_adapter as engine
 from .dataset_generator import (
     MAX_UPLOAD_SIZE,
@@ -32,6 +34,7 @@ from .dataset_generator import (
 )
 from .fault_injector import FaultSpec, NotPossible, inject
 from .sandbox import LabError, Sandbox, require_space
+from .scoring import score
 
 
 class State(str, Enum):
@@ -49,11 +52,12 @@ class State(str, Enum):
 
 
 # action: (states it may start from, state while it runs, state afterwards)
-# Verifying a damaged backup is added in a later sprint.
 ACTIONS = {
     "generate": ({State.IDLE}, State.GENERATING, State.DATASET_READY),
     "backup": ({State.DATASET_READY}, State.BACKING_UP, State.BACKUP_READY),
     "inject": ({State.BACKUP_READY}, State.INJECTING, State.FAULT_INJECTED),
+    # Without a fault this is a healthy control.
+    "verify": ({State.BACKUP_READY, State.FAULT_INJECTED}, State.VERIFYING, State.COMPLETED),
 }
 RUNNING = {State.GENERATING, State.BACKING_UP, State.INJECTING, State.VERIFYING}
 
@@ -79,6 +83,8 @@ class Experiment:
         self.metrics: dict[str, float] = {}  # seconds per step
         self.backup_summary: dict[str, Any] | None = None
         self.fault: dict[str, Any] | None = None  # never given to a verifier
+        self.result: dict[str, Any] | None = None
+        self._manifest: Manifest | None = None  # the newest approved one
         self._lock = threading.Lock()
         self._cancel = threading.Event()
 
@@ -138,6 +144,44 @@ class Experiment:
         self.log("WARNING", f"fault injected: {fault['description']}")
         return fault
 
+    def verify(self) -> dict[str, Any]:
+        """Run the timestamp checks and L3 on the same files, then score L3."""
+        with self._step("verify"):
+            box, fault = self._box(), self.fault
+            # First, because a simulated fault may edit an original during L3.
+            timestamps = [
+                baseline.check(box, method)
+                for method in (baseline.TIMESTAMP, baseline.TIMESTAMP_AND_SIZE)
+            ]
+            simulate = (fault["fault"], fault["key"]) if fault and fault["simulated"] else None
+            l3 = engine.run_verify(
+                box, self._cancel, lambda line: self.log("INFO", line), simulate
+            )
+            self._record_time("verify", l3.seconds)
+
+            # The check has ended: only now is its result compared with the fault.
+            result = {
+                "experiment_id": box.experiment_id,
+                "baselines": [asdict(b) for b in timestamps],
+                "l3": {
+                    "exit_code": l3.exit_code,
+                    "seconds": l3.seconds,
+                    "bytes_read": l3.audit["bytes_read"] if l3.audit else None,
+                    "manifest_trust": _manifest_trust(l3),
+                    "findings": l3.findings,
+                },
+                "score": asdict(score(fault, l3.findings, self._manifest)),
+            }
+            atomic_write_json(box.folder("records") / "result.json", result)
+            self.result = result
+        outcome = result["score"]
+        self.log(
+            "SUCCESS" if outcome["correct"] else "ERROR",
+            f"L3: {outcome['outcome']}; expected {outcome['expected']}, "
+            f"reported {', '.join(outcome['observed']) or 'nothing'}",
+        )
+        return result
+
     def _backup_and_check(self, backup_name: str, control_name: str) -> None:
         box = self._box()
         backup = engine.run_backup(box, self._cancel, lambda line: self.log("INFO", line))
@@ -148,6 +192,7 @@ class Experiment:
         _require_clean(control, len(manifest.files))
         self._record_time(backup_name, backup.seconds)
         self._record_time(control_name, control.seconds)
+        self._manifest = manifest
         entries = manifest.files.values()
         self.backup_summary = {
             "files": len(manifest.files),
@@ -175,7 +220,8 @@ class Experiment:
                 raise InvalidAction("cancel the running operation first")
             if self.box:
                 self.box.delete()
-            self.box = self.error = self.backup_summary = self.fault = None
+            self.box = self.error = self.backup_summary = None
+            self.fault = self.result = None
             self.events, self.metrics = [], {}
             self.state = State.IDLE
 
@@ -235,6 +281,12 @@ class Experiment:
             pass  # for example a full disk: the state below still changes
         with self._lock:
             self.error, self.state = message, state
+
+
+def _manifest_trust(l3: engine.VerifyResult) -> str:
+    if any(f["status"] in TRUST_FAILURE for f in l3.findings):
+        return "failed"
+    return "authenticated" if l3.audit and l3.audit["manifest_hash"] else "not checked"
 
 
 def _require_clean(control: engine.VerifyResult, files: int) -> None:

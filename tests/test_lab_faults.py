@@ -147,9 +147,11 @@ def test_permission_denied_while_checking(exp):
 
 
 def test_original_that_keeps_changing(exp):
+    original = exp.box.file("source", BIG).read_bytes()
     result, (finding,), changed = _simulate(exp, "source_changing")
     assert (finding["status"], finding["file"]) == ("UNSTABLE_FILE", BIG)
     assert result.exit_code == 2 and changed == {f"source/{BIG}"}
+    assert exp.box.file("source", BIG).read_bytes() != original
 
 
 def test_killed_check_claims_nothing_and_can_be_repeated(exp):
