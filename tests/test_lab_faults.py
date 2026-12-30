@@ -10,7 +10,14 @@ import pytest
 from backupguard.lab import verification_adapter as engine
 from backupguard.lab.dataset_generator import MIB, DatasetSpec
 from backupguard.lab.experiment import Experiment, InvalidAction, State
-from backupguard.lab.fault_injector import FAULTS, SILENT, FaultSpec, NotPossible
+from backupguard.lab.fault_injector import (
+    FAULTS,
+    MAX_CHANGES_LISTED,
+    SILENT,
+    SIMULATED,
+    FaultSpec,
+    NotPossible,
+)
 from backupguard.lab.sandbox import LabError
 
 BIG = "part-00/synthetic-00005.bin"  # 5 MiB, so more than one chunk
@@ -76,7 +83,7 @@ def test_silent_faults(exp, fault):
     old, new = stored[BIG], (exp.box.path / name).read_bytes()
     real = [i for i, (a, b) in enumerate(zip(old, new)) if a != b]
     assert record["bytes_changed"] == len(real) > 0
-    assert [c["offset"] for c in record["changes"]] == real[:1000]
+    assert [c["offset"] for c in record["changes"]] == real[:MAX_CHANGES_LISTED]
     for change in record["changes"]:
         a, b = old[change["offset"]], new[change["offset"]]
         assert (change["original"], change["modified"]) == (a, b)
@@ -109,17 +116,47 @@ def test_visible_faults_get_the_right_name_from_l3(exp, fault):
 
 def test_disconnected_store_is_unreachable(exp):
     exp.inject_fault(FaultSpec("unreachable"))
-    lines = []
-    with pytest.raises(LabError, match="exit code 2"):  # verify writes no audit in this case
-        engine.run_verify(exp.box, threading.Event(), lines.append)
-    assert any("UNREACHABLE" in line for line in lines)
+    result = engine.run_verify(exp.box, threading.Event(), lambda line: None)
+    assert result.exit_code == 2 and result.audit is None  # L3 writes no audit in this case
+    assert [f["status"] for f in result.findings] == ["UNREACHABLE"]
     folder = exp.box.path
     exp.reset()
     assert not folder.exists()
 
 
 def test_every_fault_is_covered():
-    assert set(FAULTS) == set(EXPECTED) | {"unreachable"}
+    assert set(FAULTS) == set(EXPECTED) | {"unreachable"} | set(SIMULATED)
+
+
+def _simulate(exp, fault):
+    record = exp.inject_fault(FaultSpec(fault, file=BIG))
+    assert record["simulated"] and not record["silent"]
+    before = _tree(exp.box)
+    lines = []
+    result = engine.run_verify(
+        exp.box, threading.Event(), lines.append, (fault, record["key"]))
+    changed = {n for n, v in _tree(exp.box).items() if before.get(n) != v}
+    return result, [f for f in result.findings if f["status"] != "VERIFIED"], changed
+
+
+def test_permission_denied_while_checking(exp):
+    result, (finding,), changed = _simulate(exp, "permission_denied")
+    assert (finding["status"], finding["file"]) == ("PERMISSION_DENIED", BIG)
+    assert result.exit_code == 2 and not changed
+    assert result.audit["files_verified"] == 5  # the other files were still checked
+
+
+def test_original_that_keeps_changing(exp):
+    result, (finding,), changed = _simulate(exp, "source_changing")
+    assert (finding["status"], finding["file"]) == ("UNSTABLE_FILE", BIG)
+    assert result.exit_code == 2 and changed == {f"source/{BIG}"}
+
+
+def test_killed_check_claims_nothing_and_can_be_repeated(exp):
+    result, (finding,), changed = _simulate(exp, "interrupted")
+    assert finding["status"] == "INTERRUPTED" and result.audit is None and not changed
+    assert len(result.findings) == 1  # no file is called verified
+    assert engine.run_verify(exp.box, threading.Event(), lambda line: None).exit_code == 0
 
 
 def test_stale_uses_two_genuine_signed_versions(exp):

@@ -3,13 +3,14 @@
 The commands run in their own process, started in the sandbox folder, so their
 ``state/`` is the sandbox's. That process gets the sandbox's temporary key and
 no AWS settings. Nothing here decides a status: results come from the audit
-file that ``verify`` writes.
+file that ``verify`` writes, or from its output if it stopped before that.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..manifest import KeyStore, Manifest, ManifestStore
+from ..status import ALL_STATUSES, INTERRUPTED
 from .dataset_generator import Cancelled
 from .sandbox import LabError, Sandbox
 
@@ -28,6 +30,8 @@ KEY_ID = "lab"
 POLL_SECONDS = 0.05
 
 Output = Callable[[str], None]
+
+_REPORT = re.compile(r"backupguard: ([A-Z_]+): (.*)")  # written by backup.report()
 
 
 @dataclass(frozen=True)
@@ -40,7 +44,10 @@ class CommandResult:
 class VerifyResult:
     exit_code: int
     seconds: float
-    audit: dict[str, Any]  # exactly as written by ``verify``
+    audit: dict[str, Any] | None  # exactly as written by ``verify``
+    # From the audit. If verify stopped before writing one: the status it
+    # printed, or INTERRUPTED if the process was killed.
+    findings: list[dict[str, Any]]
 
 
 def run_backup(box: Sandbox, cancel: threading.Event, output: Output) -> CommandResult:
@@ -48,16 +55,46 @@ def run_backup(box: Sandbox, cancel: threading.Event, output: Output) -> Command
     return _run(box, ["backup", source, store, "--dataset", DATASET], cancel, output)
 
 
-def run_verify(box: Sandbox, cancel: threading.Event, output: Output) -> VerifyResult:
-    """Run the full L3 check and return its audit."""
+def run_verify(
+    box: Sandbox,
+    cancel: threading.Event,
+    output: Output,
+    simulate: tuple[str, str] | None = None,
+) -> VerifyResult:
+    """Run the full L3 check and return what it reported.
+
+    ``simulate`` is a fault from ``worker.py`` and the file it affects.
+    """
     audits = box.folder("state") / "audits" / DATASET
     before = set(audits.glob("*.json"))
-    result = _run(box, ["verify", DATASET, "--level", "L3", "--strict"], cancel, output)
+    lines: list[str] = []
+
+    def keep(line: str) -> None:
+        lines.append(line)
+        output(line)
+
+    command = ["verify", DATASET, "--level", "L3", "--strict"]
+    result = _run(box, command, cancel, keep, simulate)
+    code = result.exit_code
     new = set(audits.glob("*.json")) - before
-    if len(new) != 1:
-        raise LabError(f"verify wrote no audit (exit code {result.exit_code}); see the log")
-    audit = json.loads(new.pop().read_text(encoding="utf-8"))
-    return VerifyResult(result.exit_code, result.seconds, audit)
+    if len(new) > 1:
+        raise LabError("verify wrote more than one audit")
+    if new:
+        audit = json.loads(new.pop().read_text(encoding="utf-8"))
+        if audit["exit_code"] != code:
+            raise LabError(f"verify ended with {code} but its audit says {audit['exit_code']}")
+        return VerifyResult(code, result.seconds, audit, audit["findings"])
+    if code in (2, 3):
+        for line in lines:
+            match = _REPORT.match(line)
+            if match and match.group(1) in ALL_STATUSES:
+                finding = {"status": match.group(1), "file": None, "reason": match.group(2)}
+                return VerifyResult(code, result.seconds, None, [finding])
+    if code not in (0, 1, 2, 3):
+        reason = "the check was killed before it finished, so it reported nothing"
+        finding = {"status": INTERRUPTED, "file": None, "reason": reason}
+        return VerifyResult(code, result.seconds, None, [finding])
+    raise LabError(f"verify wrote no audit (exit code {code}); see the log")
 
 
 def read_manifest(box: Sandbox) -> Manifest:
@@ -88,13 +125,18 @@ def _environment(box: Sandbox) -> dict[str, str]:
 
 
 def _run(
-    box: Sandbox, arguments: list[str], cancel: threading.Event, output: Output
+    box: Sandbox,
+    arguments: list[str],
+    cancel: threading.Event,
+    output: Output,
+    simulate: tuple[str, str] | None = None,
 ) -> CommandResult:
     if cancel.is_set():
         raise Cancelled("cancelled")
+    module = ["backupguard.lab.worker", *simulate] if simulate else ["backupguard"]
     started = time.perf_counter()
     process = subprocess.Popen(
-        [sys.executable, "-m", "backupguard", *arguments],
+        [sys.executable, "-m", *module, *arguments],
         cwd=box.path,
         env=_environment(box),
         stdin=subprocess.DEVNULL,

@@ -9,7 +9,7 @@ from backupguard.lab import baseline
 from backupguard.lab.baseline import COULD_NOT_CHECK, NO_PROBLEM, PROBLEM
 from backupguard.lab.dataset_generator import DatasetSpec
 from backupguard.lab.experiment import Experiment
-from backupguard.lab.fault_injector import FAULTS, SILENT, FaultSpec
+from backupguard.lab.fault_injector import FAULTS, SILENT, SIMULATED, FaultSpec
 
 BIG = "part-00/synthetic-00005.bin"
 
@@ -28,6 +28,7 @@ EXPECTED = {
     "manifest_rollback": (NO_PROBLEM, NO_PROBLEM),
     "wrong_key": (NO_PROBLEM, NO_PROBLEM),
     "unreachable": (COULD_NOT_CHECK, COULD_NOT_CHECK),
+    **dict.fromkeys(SIMULATED, (NO_PROBLEM, NO_PROBLEM)),
 }
 
 

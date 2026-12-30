@@ -241,7 +241,8 @@ def _require_clean(control: engine.VerifyResult, files: int) -> None:
     """Raise unless L3 itself reported every file as intact and up to date."""
     audit = control.audit
     clean = (
-        control.exit_code == 0
+        audit is not None
+        and control.exit_code == 0
         and audit["files_expected"] == audit["files_verified"] == files
         and audit["source_files"] == audit["source_files_protected"] == files
         and all(f["status"] == VERIFIED for f in audit["findings"])

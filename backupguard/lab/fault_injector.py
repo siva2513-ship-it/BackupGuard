@@ -2,7 +2,8 @@
 
 Silent faults change bytes and keep the size and modified time; visible faults
 leave the traces a real overwrite or deletion would (ARCHITECTURE.md section
-17.1). The record returned here is the ground truth. It must never be given to
+17.1). Simulated faults change nothing now: they happen while L3 runs, in
+``worker.py``. The record returned here is the ground truth. It must never be given to
 the verifier or to the timestamp checks.
 """
 
@@ -22,10 +23,11 @@ from ..storage import long_path
 from . import verification_adapter as engine
 from .dataset_generator import DEFAULT_SEED, KIB
 from .sandbox import LabError, Sandbox
+from .worker import INTERRUPTED, PERMISSION_DENIED, SIMULATED, SOURCE_CHANGING
 
 ZERO_BLOCK = 4 * KIB
 MAX_QUANTITY = 1000
-MAX_CHANGES_LISTED = 1000
+MAX_CHANGES_LISTED = ZERO_BLOCK
 
 SILENT = {
     "bit_flip": "One bit flipped",
@@ -51,7 +53,7 @@ VISIBLE = {
     "wrong_key": "Checked with a different signing key",
     "unreachable": "Store disconnected",
 }
-FAULTS = SILENT | VISIBLE
+FAULTS = SILENT | VISIBLE | SIMULATED
 
 
 class NotPossible(LabError):
@@ -97,6 +99,7 @@ def inject(box: Sandbox, spec: FaultSpec, back_up_again: Callable[[], None]) -> 
         "fault": spec.fault,
         "description": FAULTS[spec.fault],
         "silent": spec.fault in SILENT,
+        "simulated": spec.fault in SIMULATED,
         "seed": spec.seed,
         "position": spec.position,
         "quantity": spec.quantity,
@@ -138,7 +141,7 @@ def _key(entry: ManifestEntry) -> str:
 
 def _choose_file(manifest: Manifest, spec: FaultSpec, rng: random.Random) -> str:
     if spec.fault in ("missing", "append", "orphan", "source_deleted", "unprotected",
-                      "manifest_tamper", "wrong_key", "unreachable"):
+                      "manifest_tamper", "wrong_key", "unreachable", PERMISSION_DENIED):
         smallest = 0
     else:
         smallest = spec.quantity if spec.fault == "random_bits" else 1
@@ -335,7 +338,8 @@ def _manifest_tamper(target: _Target) -> dict[str, Any]:
     other = b"0" if digest[:1] != b"0" else b"1"
     changed = _change(path, [(offset, lambda _: other, 1)], False)
     json.loads(path.read_bytes())  # still readable: only the signature can show it
-    return {"where": "store", "key": key, **changed}
+    # The whole manifest is affected, not only the file whose hash was edited.
+    return {"where": "store", "key": key, "file": None, "edited_entry": target.entry.path, **changed}
 
 
 def _manifest_rollback(target: _Target) -> dict[str, Any]:
@@ -364,6 +368,14 @@ def _unreachable(target: _Target) -> dict[str, Any]:
     return {"where": "store", "key": None, "file": None}
 
 
+def _during_check(where: str) -> Callable[[_Target], dict[str, Any]]:
+    def describe(target: _Target) -> dict[str, Any]:
+        key = target.entry.path if where == "source" else _key(target.entry)
+        return {"where": where, "key": key}
+
+    return describe
+
+
 _APPLY: dict[str, Callable[[_Target], dict[str, Any]]] = {
     "bit_flip": lambda t: _flip_at(t, t.offset),
     "first_byte": lambda t: _flip_at(t, 0),
@@ -385,4 +397,7 @@ _APPLY: dict[str, Callable[[_Target], dict[str, Any]]] = {
     "manifest_rollback": _manifest_rollback,
     "wrong_key": _wrong_key,
     "unreachable": _unreachable,
+    PERMISSION_DENIED: _during_check("store"),
+    INTERRUPTED: _during_check("store"),
+    SOURCE_CHANGING: _during_check("source"),
 }
