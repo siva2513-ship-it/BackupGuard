@@ -1,0 +1,445 @@
+"""The Lab server: a real server is started, and real requests are sent."""
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import requests
+import uvicorn
+
+from backupguard.lab import verification_adapter as engine
+from backupguard.lab.fault_injector import FAULTS
+from backupguard.lab.sandbox import LabError
+from backupguard.lab.web import app as app_module
+from backupguard.lab.web.app import create_app
+from backupguard.lab.web.settings import Settings
+
+PASSWORD = "correct horse battery"
+MIB = 1024**2
+
+
+class Client:
+    """A browser: keeps the cookie and the token of its page."""
+
+    def __init__(self, url, cookie="lab"):
+        self.url, self.cookie = url, cookie
+        self.id = self.token = None
+
+    def request(self, method, path, **kwargs):
+        headers = kwargs.pop("headers", {})
+        if self.id:
+            headers = {"Cookie": f"{self.cookie}={self.id}", **headers}
+        if method == "POST" and self.token:
+            headers = {"X-Lab-Token": self.token, **headers}
+        r = requests.request(method, self.url + path, headers=headers, timeout=30,
+                             allow_redirects=False, **kwargs)
+        self.id = r.cookies.get(self.cookie) or self.id
+        return r
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path, body=None, **kwargs):
+        return self.request("POST", path, json=body, **kwargs)
+
+    def open(self):
+        r = self.get("/")
+        assert r.status_code == 200, r.text
+        self.token = r.text.split('name="lab-token" content="')[1].split('"')[0]
+        return self
+
+    def state(self):
+        return self.get("/api/state").json()
+
+    def do(self, action, body=None, until=None):
+        r = self.post(f"/api/{action}", body)
+        assert r.status_code == 202, r.text
+        return self.wait(until)
+
+    def wait(self, until=None):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            state = self.state()
+            settled = state["allowed"] and state["allowed"] != ["cancel"]
+            if state["state"] == until or (until is None and settled):
+                return state
+            time.sleep(0.03)
+        raise AssertionError(f"timed out in {state}")
+
+
+@pytest.fixture
+def serve(tmp_path):
+    servers = []
+
+    def start(**settings):
+        app = create_app(Settings(root=tmp_path / "lab", **settings))
+        config = uvicorn.Config(app, port=0, log_level="warning", timeout_graceful_shutdown=1)
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run)
+        thread.start()
+        servers.append((server, thread))
+        while not server.started:
+            assert thread.is_alive()
+            time.sleep(0.01)
+        return f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}", app
+
+    yield start
+    for server, thread in servers:
+        server.should_exit = True
+        thread.join(20)
+        assert not thread.is_alive()
+    assert not list((tmp_path / "lab").iterdir())  # every experiment was deleted
+
+
+@pytest.fixture
+def client(serve):
+    return Client(serve()[0]).open()
+
+
+def _experiment(client, **dataset):
+    client.do("generate", {"kind": "mixed", "count": 6, **dataset})
+    return client.do("backup")
+
+
+# The whole experiment
+
+
+def test_whole_experiment(client):
+    assert client.state()["allowed"] == ["generate"]
+    ready = _experiment(client)
+    assert ready["state"] == "BACKUP_READY" and ready["backup"]["files"] == 6
+    big = ready["files"].index("part-00/synthetic-00005.bin")
+    injected = client.do("inject", {"fault": "bit_flip", "position": 73, "file_number": big})
+    fault = injected["fault"]
+    assert injected["state"] == "FAULT_INJECTED" and injected["result"] is None
+    assert fault["changes"][0]["offset"] == int(5 * MIB * 0.73) and fault["time_unchanged"]
+    assert fault["modified_before"] == fault["modified_after"]
+
+    # Before L3 has run, nothing gives the answer away.
+    before = client.get("/api/compare").json()
+    assert before["file"] == "part-00/synthetic-00005.bin"
+    assert before["stored"]["l3"] == ["UNVERIFIED"] and before["stored"]["sha256"] is None
+    assert before["source"]["sha256"] == before["manifest"]["sha256"]
+
+    done = client.do("verify")
+    assert done["state"] == "COMPLETED" and done["allowed"] == ["reset"]
+    result = done["result"]
+    assert [b["verdict"] for b in result["baselines"]] == ["no problem found"] * 2
+    assert result["l3"]["counts"] == {"CORRUPTED": 1, "VERIFIED": 5}
+    assert result["score"]["correct"] and result["score"]["located"]
+    after = client.get("/api/compare").json()
+    assert after["stored"]["l3"] == ["CORRUPTED"]
+    assert after["stored"]["sha256"] != after["manifest"]["sha256"]
+    assert after["manifest"]["trust"] == "authenticated"
+    healthy = client.get("/api/compare?file_number=0").json()
+    assert healthy["stored"]["l3"] == ["VERIFIED"]
+
+    assert "CORRUPTED" in client.get("/api/log").text
+    assert client.post("/api/reset").json() == {"ok": True}
+    assert client.state()["state"] == "IDLE" and client.state()["fault"] is None
+
+
+@pytest.mark.parametrize("fault, stored, trust", [
+    ("missing", ["MISSING"], "authenticated"), ("source_deleted", ["VERIFIED"], "authenticated"),
+    ("wrong_key", None, "failed"), ("unreachable", ["no result"], "not checked"),
+    ("interrupted", ["no result"], "not checked"),
+])
+def test_compare_copes_with_every_kind_of_damage(client, fault, stored, trust):
+    _experiment(client)
+    client.do("inject", {"fault": fault})
+    done = client.do("verify")
+    assert done["result"]["score"]["correct"]
+    shown = client.get("/api/compare").json()
+    assert shown["manifest"]["trust"] == trust
+    assert stored is None or shown["stored"]["l3"] == stored
+    if fault == "source_deleted":
+        assert shown["source"] == {"found": False, "l3": ["SOURCE_DELETED"]}
+
+
+def test_uploaded_file(client):
+    r = client.request("POST", "/api/upload?name=../../notes.txt", data=b"hello" * 100)
+    assert r.status_code == 202
+    assert client.wait()["dataset"] == {"kind": "upload"}
+    assert client.do("backup")["files"] == ["upload-0001.txt"]
+
+
+def test_events_send_state_and_log(client):
+    messages = []
+
+    def listen():
+        r = client.get("/api/events", stream=True)
+        name = None
+        for line in r.iter_lines(decode_unicode=True):
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: "):
+                messages.append((name, json.loads(line[6:])))
+                if name == "state" and messages[-1][1]["state"] == "DATASET_READY":
+                    r.close()
+                    return
+
+    thread = threading.Thread(target=listen)
+    thread.start()
+    client.do("generate", {"kind": "single", "size": 1000})
+    thread.join(20)
+    assert not thread.is_alive()
+    assert messages[0] == ("clear", {})
+    assert any(n == "log" and d[0][1] == "SUCCESS" for n, d in messages)
+
+
+def test_impossible_fault_explains_itself_and_can_be_changed(client):
+    client.do("generate", {"kind": "single", "size": 0})
+    client.do("backup")
+    state = client.do("inject", {"fault": "bit_flip"})
+    assert state["state"] == "BACKUP_READY" and "needs a file" in state["message"]
+    assert client.do("inject", {"fault": "missing"})["message"] is None
+
+
+def test_running_operation_can_be_cancelled(client, monkeypatch):
+    real = engine.subprocess.Popen
+    monkeypatch.setattr(engine.subprocess, "Popen", lambda command, **kwargs: real(
+        [command[0], "-c", "import time; time.sleep(60)"], **kwargs))
+    client.do("generate", {"kind": "single", "size": 1000})
+    running = client.do("backup", until="BACKING_UP")
+    assert running["allowed"] == ["cancel"]
+    assert client.post("/api/reset").status_code == 409
+    assert client.get("/api/compare").status_code == 409
+    assert client.post("/api/cancel").json() == {"ok": True}
+    assert client.wait()["state"] == "CANCELLED"
+    assert client.post("/api/reset").status_code == 200
+
+
+def test_too_long_an_operation_is_stopped(serve, monkeypatch):
+    url, app = serve()
+    client = Client(url).open()
+    client.do("generate", {"kind": "single", "size": 1000})
+    app.state.visitors.get(client.id)._limit = 0.3
+    real = engine.subprocess.Popen
+    monkeypatch.setattr(engine.subprocess, "Popen", lambda command, **kwargs: real(
+        [command[0], "-c", "import time; time.sleep(60)"], **kwargs))
+    assert client.do("backup", until="CANCELLED")
+
+
+# Refusals
+
+
+def test_actions_out_of_order_are_refused(client):
+    for path, body in (("backup", None), ("verify", None), ("inject", {"fault": "bit_flip"})):
+        r = client.post(f"/api/{path}", body)
+        assert r.status_code == 409 and "IDLE" in r.json()["detail"]
+    assert client.get("/api/compare").status_code == 409
+
+
+@pytest.mark.parametrize("path, body", [
+    ("generate", {"kind": "video"}), ("generate", {"kind": "single", "size": -1}),
+    ("generate", {"kind": "single", "size": "1"}), ("generate", {"kind": "single", "size": 1.5}),
+    ("generate", {"kind": "many", "count": 10**9}), ("generate", {"kind": "single", "path": "C:/"}),
+    ("generate", {"kind": "many", "size": 3 * MIB, "count": 5}), ("generate", {}), ("generate", None),
+    ("generate", {"kind": "single", "size": 11 * MIB}),
+])
+def test_bad_datasets_are_refused(serve, path, body):
+    client = Client(serve(max_file_mib=10, max_total_mib=12)[0]).open()
+    assert client.post(f"/api/{path}", body).status_code in (400, 422)
+    assert client.state()["state"] == "IDLE"
+
+
+def test_a_file_to_damage_cannot_be_named(client):
+    _experiment(client)
+    for body in ({"fault": "missing", "file": "C:/Windows/win.ini"}, {"fault": "missing", "file_number": 6},
+                 {"fault": "missing", "file_number": -1}, {"fault": "missing", "file_number": "../x"},
+                 {"fault": "format"}, {"fault": "bit_flip", "position": 101}):
+        assert client.post("/api/inject", body).status_code in (400, 422), body
+    assert client.get("/api/compare?file_number=99").status_code == 400
+    assert client.get("/api/compare?file_number=../x").status_code == 422
+    assert client.state()["state"] == "BACKUP_READY"
+
+
+def test_large_requests_are_refused(serve):
+    client = Client(serve(max_upload_mib=1)[0]).open()
+    assert client.post("/api/generate", {"kind": "x" * 20000}).status_code == 413
+    chunked = client.request("POST", "/api/generate", data=iter([b"{}"]))
+    assert chunked.status_code == 413
+    assert client.request("POST", "/api/upload?name=a", data=b"x" * (MIB + 1)).status_code == 413
+    assert client.request("POST", "/api/upload", data=iter([b"x" * MIB, b"x"])).status_code == 413
+    assert client.state()["state"] == "IDLE"
+    assert client.request("POST", "/api/upload", data=b"x" * MIB).status_code == 202
+
+
+def test_changes_need_the_token_of_the_page(client):
+    token = client.token
+    for headers in ({"X-Lab-Token": "wrong"}, {"X-Lab-Token": ""},
+                    {"X-Lab-Token": token, "Origin": "https://evil.example"}):
+        for path in ("generate", "upload", "backup", "inject", "verify", "cancel", "reset"):
+            r = client.post(f"/api/{path}", {"kind": "single", "fault": "missing"}, headers=headers)
+            assert r.status_code == 403, (path, headers)
+    assert client.state()["state"] == "IDLE"
+
+
+def test_other_host_names_are_refused(client):
+    assert client.get("/", headers={"Host": "evil.example"}).status_code == 400
+
+
+def test_visitors_cannot_see_each_other(serve):
+    url, _ = serve()
+    one, two = Client(url).open(), Client(url).open()
+    _experiment(one)
+    assert two.state()["state"] == "IDLE" and two.get("/api/log").text == ""
+    stolen = two.post("/api/reset", headers={"Cookie": f"lab={one.id}"})  # with two's token
+    assert stolen.status_code == 403 and one.state()["state"] == "BACKUP_READY"
+
+
+def test_api_needs_a_session(serve):
+    nobody = Client(serve()[0])
+    for path in ("state", "events", "compare", "log"):
+        assert nobody.get(f"/api/{path}").status_code == 401
+    assert nobody.post("/api/reset").status_code == 401
+    assert nobody.get("/health").json() == {"ok": True}
+    assert nobody.get("/docs").status_code == nobody.get("/openapi.json").status_code == 404
+
+
+# Login
+
+
+def _log_in(url, password=PASSWORD):
+    client = Client(url)
+    return client, client.post("/login", {"password": password})
+
+
+def test_login(serve):
+    url, _ = serve(password=PASSWORD)
+    nobody = Client(url)
+    for path in app_module.TABS:
+        r = nobody.get(path)
+        assert r.status_code == 303 and r.headers["location"] == "/login"
+    assert nobody.get("/api/state").status_code == 401
+    assert _log_in(url, "wrong")[1].status_code == 403
+    client, r = _log_in(url)
+    assert r.status_code == 200 and "HttpOnly" in r.headers["set-cookie"]
+    client.open()
+    assert client.state()["state"] == "IDLE"
+    assert client.post("/logout").status_code == 200
+    assert client.get("/api/state").status_code == 401
+
+
+def test_guessing_is_slowed_down(serve):
+    url, _ = serve(password=PASSWORD)
+    codes = [_log_in(url, f"guess {n}")[1].status_code for n in range(12)]
+    assert codes == [403] * 10 + [429] * 2
+    assert _log_in(url)[1].status_code == 429  # even the right one, for a minute
+
+
+def test_public_server_uses_https_only_cookies(serve):
+    url, _ = serve(password=PASSWORD, allowed_hosts=("127.0.0.1", "lab.example"))
+    cookie = _log_in(url)[1].headers["set-cookie"]
+    assert cookie.startswith("__Host-lab=") and "Secure" in cookie and "HttpOnly" in cookie
+
+
+# Limits
+
+
+def test_places_are_limited_and_freed(serve, monkeypatch):
+    url, app = serve(max_visitors=2)
+    one, two = Client(url).open(), Client(url).open()
+    assert Client(url).get("/").status_code == 503
+    _experiment(one)
+    monkeypatch.setattr("backupguard.lab.web.visitors.UNUSED_SECONDS", 0)
+    time.sleep(0.02)
+    Client(url).open()  # takes the place of the visitor who did nothing
+    assert two.get("/api/state").status_code == 401 and one.state()["state"] == "BACKUP_READY"
+
+
+def test_idle_visitors_are_removed_with_their_files(serve, tmp_path):
+    url, app = serve()
+    client = Client(url).open()
+    _experiment(client)
+    visitors = app.state.visitors
+    visitors.remove_idle()
+    assert client.state()["state"] == "BACKUP_READY"
+    visitors.get(client.id).last_seen -= 61 * 60
+    visitors.remove_idle()
+    assert client.get("/api/state").status_code == 401
+    assert not list((tmp_path / "lab").iterdir())
+
+
+def test_operations_at_the_same_time_are_limited(serve, monkeypatch):
+    url, _ = serve(max_running=1)
+    one, two = Client(url).open(), Client(url).open()
+    one.do("generate", {"kind": "single", "size": 1000})
+    real = engine.subprocess.Popen
+    with monkeypatch.context() as m:
+        m.setattr(engine.subprocess, "Popen", lambda command, **kwargs: real(
+            [command[0], "-c", "import time; time.sleep(60)"], **kwargs))
+        one.do("backup", until="BACKING_UP")
+        r = two.post("/api/generate", {"kind": "single", "size": 1000})
+        assert r.status_code == 503 and "busy" in r.json()["detail"]
+        one.post("/api/cancel")
+        one.wait()
+    assert two.do("generate", {"kind": "single", "size": 1000})["state"] == "DATASET_READY"
+
+
+@pytest.mark.parametrize("env", [
+    {"LAB_HOST": "0.0.0.0"}, {"LAB_ALLOWED_HOSTS": "lab.example"},
+    {"LAB_HOST": "0.0.0.0", "LAB_PASSWORD": "short"},
+    {"LAB_ALLOWED_HOSTS": "*", "LAB_PASSWORD": PASSWORD}, {"LAB_PORT": "abc"},
+    {"LAB_MAX_FILE_MIB": "0"}, {"LAB_MAX_FILE_MIB": "999999"},
+])
+def test_unsafe_settings_do_not_start(env):
+    with pytest.raises(LabError):
+        Settings.from_environment(env)
+
+
+def test_settings():
+    local = Settings.from_environment({})
+    assert local.host == "127.0.0.1" and not local.public and local.max_file_mib == 4096
+    hosted = Settings.from_environment(
+        {"LAB_ALLOWED_HOSTS": "lab.example", "LAB_PASSWORD": PASSWORD, "LAB_MAX_FILES": "50"})
+    assert hosted.public and hosted.max_file_mib == 256 and hosted.max_files == 50
+    assert PASSWORD not in repr(hosted)
+
+
+# Pages
+
+
+def test_pages(client):
+    page = client.get("/").text
+    for fault in FAULTS:
+        assert f'value="{fault}"' in page
+    for path in ("/edge-cases", "/stress", "/benchmarks"):
+        assert "NOT IMPLEMENTED" in client.get(path).text
+
+
+def test_pages_work_without_internet_and_without_inline_code(client):
+    r = client.get("/")
+    assert "default-src 'self'" in r.headers["content-security-policy"]
+    assert "http://" not in r.text and "https://" not in r.text and "style=" not in r.text
+    static = Path(app_module.__file__).parent / "static"
+    for path in static.rglob("*"):
+        if path.is_file():
+            name = path.relative_to(static).as_posix()
+            assert client.get(f"/static/{name}").status_code == 200
+    assert client.get("/static/../app.py").status_code == 404
+    assert client.get("/static/%2e%2e/app.py").status_code == 404
+
+
+def test_no_secret_reaches_the_page(serve):
+    url, app = serve(password=PASSWORD)
+    client, _ = _log_in(url)
+    client.open()
+    _experiment(client)
+    client.do("inject", {"fault": "bit_flip"})
+    client.do("verify")
+    key = app.state.visitors.get(client.id).experiment.box.key_b64
+    for path in ("/", "/api/state", "/api/compare", "/api/log"):
+        text = client.get(path).text
+        assert key not in text and PASSWORD not in text
+
+
+def test_the_password_is_not_given_to_the_commands(serve, monkeypatch):
+    monkeypatch.setenv("LAB_PASSWORD", PASSWORD)
+    url, app = serve()
+    client = Client(url).open()
+    client.do("generate", {"kind": "single", "size": 10})
+    env = engine._environment(app.state.visitors.get(client.id).experiment.box)
+    assert PASSWORD not in env.values()

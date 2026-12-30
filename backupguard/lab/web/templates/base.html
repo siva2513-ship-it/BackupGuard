@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if token %}<meta name="lab-token" content="{{ token }}">{% endif %}
+  <title>{% block title %}{{ tabs[path] }}{% endblock %} · BackupGuard Lab</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/vendor/bootstrap.min.css">
+  <link rel="stylesheet" href="/static/lab.css">
+</head>
+<body>
+  <header class="lab-header">
+    <div class="container-xxl d-flex flex-wrap align-items-center gap-3 py-3">
+      <img src="/static/icon.svg" alt="" width="36" height="36">
+      <div class="me-auto">
+        <div class="lab-name">BackupGuard Lab</div>
+        <div class="lab-tagline">Break the backup. Prove the integrity.</div>
+      </div>
+      {% if login %}<button class="btn btn-sm btn-outline-secondary" id="logout" type="button">Log out</button>{% endif %}
+    </div>
+    {% if tabs %}
+    <nav class="container-xxl lab-tabs" aria-label="Lab pages">
+      {% for link, name in tabs.items() %}
+      <a href="{{ link }}" {% if link == path %}class="active" aria-current="page"{% endif %}>{{ name }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </header>
+  <main class="container-xxl py-4">{% block main %}{% endblock %}</main>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

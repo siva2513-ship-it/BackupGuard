@@ -1,0 +1,62 @@
+@font-face { font-family: Inter; src: url(vendor/inter.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url(vendor/jetbrains-mono.woff2) format("woff2"); font-weight: 100 800; font-display: swap; }
+
+:root {
+  --lab-bg: #080C14; --lab-card: #111827; --lab-line: #263247; --lab-muted: #9CA9BC;
+  --lab-primary: #3B82F6; --lab-healthy: #22C55E; --lab-corrupted: #EF4444;
+  --lab-warning: #F59E0B; --lab-processing: #06B6D4;
+}
+[data-bs-theme=dark] {
+  --bs-body-bg: var(--lab-bg); --bs-body-color: #E5E9F0; --bs-border-color: var(--lab-line);
+  --bs-body-font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  --bs-font-monospace: "JetBrains Mono", Consolas, monospace;
+}
+body { font-size: .925rem; }
+[hidden] { display: none !important; }
+.mono { font-family: var(--bs-font-monospace); font-size: .8rem; }
+
+.lab-header { background: var(--lab-card); border-bottom: 1px solid var(--lab-line); }
+.lab-name { font-weight: 700; font-size: 1.15rem; line-height: 1.2; }
+.lab-tagline, .lab-muted, .lab-note { color: var(--lab-muted); }
+.lab-note { font-size: .8rem; margin: .35rem 0 .5rem; }
+.lab-tabs { display: flex; gap: .25rem; overflow-x: auto; }
+.lab-tabs a { padding: .6rem .9rem; color: var(--lab-muted); text-decoration: none; white-space: nowrap; border-bottom: 2px solid transparent; }
+.lab-tabs a:hover { color: #fff; }
+.lab-tabs a.active { color: #fff; border-color: var(--lab-primary); font-weight: 600; }
+
+.lab-card { background: var(--lab-card); border: 1px solid var(--lab-line); border-radius: .6rem; padding: 1rem 1.1rem; }
+.lab-card h2 { font-size: 1rem; font-weight: 600; margin-bottom: .75rem; }
+.lab-card h3 { font-size: .8rem; font-weight: 600; color: var(--lab-muted); margin-bottom: .4rem; }
+.lab-login { max-width: 22rem; }
+.step { display: inline-grid; place-items: center; width: 1.5rem; height: 1.5rem; margin-right: .35rem; border-radius: 50%; background: var(--lab-line); font-size: .8rem; }
+.form-label { font-size: .82rem; color: var(--lab-muted); margin-bottom: .25rem; }
+.form-control, .form-select { background-color: var(--lab-bg); }
+.btn { font-weight: 600; }
+.btn:disabled { opacity: .4; }
+
+.lab-status { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.lab-badge { display: inline-block; padding: .25rem .65rem; border: 1px solid; border-radius: 1rem; font: 600 .75rem var(--bs-font-monospace); color: var(--lab-muted); }
+.healthy { color: var(--lab-healthy); } .corrupted { color: #F87171; }
+.warning { color: var(--lab-warning); } .processing { color: var(--lab-processing); }
+.primary { color: #7DB0FB; }
+.lab-problem { color: #F87171; }
+
+.verdict, .copy { height: 100%; padding: .8rem; background: var(--lab-bg); border: 1px solid var(--lab-line); border-top-width: 3px; border-radius: .5rem; }
+.verdict.healthy { border-top-color: var(--lab-healthy); } .verdict.corrupted { border-top-color: var(--lab-corrupted); }
+.verdict.warning { border-top-color: var(--lab-warning); }
+.verdict-text { font-weight: 700; font-size: 1.05rem; margin-bottom: .5rem; overflow-wrap: anywhere; }
+.verdict dl { color: var(--bs-body-color); }
+.lab-facts { font-size: .8rem; margin-bottom: 0; }
+.lab-facts dt { font-weight: 400; color: var(--lab-muted); }
+.lab-facts dd { font-family: var(--bs-font-monospace); margin-bottom: .35rem; overflow-wrap: anywhere; }
+.finding { padding: .6rem 0; border-top: 1px solid var(--lab-line); }
+.finding:first-child { border-top: 0; padding-top: 0; }
+
+.lab-log { height: 16rem; overflow-y: auto; padding: .6rem .75rem; background: var(--lab-bg); border: 1px solid var(--lab-line); border-radius: .5rem; }
+.lab-log div { white-space: pre-wrap; overflow-wrap: anywhere; }
+.lab-log time { color: var(--lab-muted); margin-right: .6rem; }
+.lab-log b { display: inline-block; width: 4.6rem; font-weight: 600; }
+.lab-log .INFO b { color: var(--lab-muted); } .lab-log .SUCCESS b { color: var(--lab-healthy); }
+.lab-log .WARNING b { color: var(--lab-warning); } .lab-log .ERROR b { color: #F87171; }
+@media (prefers-reduced-motion: no-preference) { .lab-badge.processing { animation: lab-pulse 1.4s infinite; } }
+@keyframes lab-pulse { 50% { opacity: .55; } }

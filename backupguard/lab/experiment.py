@@ -81,10 +81,11 @@ class Experiment:
         self.error: str | None = None
         self.events: list[Event] = []
         self.metrics: dict[str, float] = {}  # seconds per step
+        self.dataset: dict[str, Any] | None = None
         self.backup_summary: dict[str, Any] | None = None
         self.fault: dict[str, Any] | None = None  # never given to a verifier
         self.result: dict[str, Any] | None = None
-        self._manifest: Manifest | None = None  # the newest approved one
+        self.manifest: Manifest | None = None  # the newest approved one
         self._lock = threading.Lock()
         self._cancel = threading.Event()
 
@@ -170,7 +171,7 @@ class Experiment:
                     "manifest_trust": _manifest_trust(l3),
                     "findings": l3.findings,
                 },
-                "score": asdict(score(fault, l3.findings, self._manifest)),
+                "score": asdict(score(fault, l3.findings, self.manifest)),
             }
             atomic_write_json(box.folder("records") / "result.json", result)
             self.result = result
@@ -192,7 +193,7 @@ class Experiment:
         _require_clean(control, len(manifest.files))
         self._record_time(backup_name, backup.seconds)
         self._record_time(control_name, control.seconds)
-        self._manifest = manifest
+        self.manifest = manifest
         entries = manifest.files.values()
         self.backup_summary = {
             "files": len(manifest.files),
@@ -220,8 +221,8 @@ class Experiment:
                 raise InvalidAction("cancel the running operation first")
             if self.box:
                 self.box.delete()
-            self.box = self.error = self.backup_summary = None
-            self.fault = self.result = None
+            self.box = self.error = self.dataset = self.backup_summary = None
+            self.fault = self.result = self.manifest = None
             self.events, self.metrics = [], {}
             self.state = State.IDLE
 
@@ -233,6 +234,7 @@ class Experiment:
             box = Sandbox.create(self.root)
             with self._lock:
                 self.box = box
+            self.dataset = config["dataset"]
             config = {"experiment_id": box.experiment_id, **config}
             atomic_write_json(box.folder("records") / "config.json", config)
             started = time.perf_counter()

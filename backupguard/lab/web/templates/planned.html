@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block main %}
+<section class="lab-card text-center py-5">
+  <span class="lab-badge warning">NOT IMPLEMENTED</span>
+  <h1 class="h4 mt-3">{{ tabs[path] }}</h1>
+  <p class="lab-muted mb-0">Planned for {{ sprint }}. {{ plan }}</p>
+</section>
+{% endblock %}
+{% block scripts %}<script src="/static/session.js" defer></script>{% endblock %}

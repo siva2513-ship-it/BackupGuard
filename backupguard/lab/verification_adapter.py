@@ -106,7 +106,7 @@ def read_manifest(box: Sandbox) -> Manifest:
 
 
 def _environment(box: Sandbox) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AWS_", "HMAC_"))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AWS_", "HMAC_", "LAB_"))}
     nowhere = str(box.folder("tmp") / "none")
     tmp = str(box.folder("tmp"))
     env.update(

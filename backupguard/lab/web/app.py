@@ -1,0 +1,382 @@
+"""The Lab's web server: pages, API, login and limits.
+
+No request can name a path: files are chosen by their number in a list, and
+everything happens in the visitor's own sandbox. Every change needs the token
+from the page, so another website cannot trigger it.
+"""
+
+# No "from __future__ import annotations" here: FastAPI could not find the
+# dependencies that are defined inside create_app().
+
+import asyncio
+import hmac
+import json
+import tempfile
+import time
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, ConfigDict
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from ..dataset_generator import DEFAULT_SEED, MIB, SINGLE_SIZES, DatasetSpec
+from ..experiment import InvalidAction
+from ..fault_injector import MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
+from ..sandbox import LabError, delete_abandoned
+from .settings import Settings
+from .views import compare, file_name, snapshot
+from .visitors import ServerBusy, Visitor, Visitors
+
+HERE = Path(__file__).parent
+MAX_BODY = 16 * 1024
+MAX_STREAMS = 4  # open pages per visitor
+POLL_SECONDS = 0.25
+HEARTBEAT_SECONDS = 15
+MAX_FAILED_LOGINS = 10  # per minute, from everyone together
+
+TABS = {
+    "/": "Live Experiment",
+    "/edge-cases": "Edge Case Testing",
+    "/stress": "Stress Testing",
+    "/benchmarks": "Benchmark Results",
+}
+PLANNED = {
+    "/edge-cases": ("Sprint 7", "30 test cards, each run against the real verifier."),
+    "/stress": ("Sprint 8", "Large files, thousands of files and 10,000 chunks."),
+    "/benchmarks": ("Sprint 8", "Repeated trials comparing L3 with timestamp checks."),
+}
+
+SECURITY_HEADERS = {
+    "content-security-policy": "default-src 'self'; img-src 'self' data:; object-src 'none'; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "same-origin",
+}
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class GenerateBody(_Body):
+    kind: str
+    size: int = MIB
+    count: int = 1
+    seed: int = DEFAULT_SEED
+
+
+class InjectBody(_Body):
+    fault: str
+    position: float = 50.0
+    quantity: int = 1
+    seed: int = DEFAULT_SEED
+    file_number: int | None = None
+
+
+class LoginBody(_Body):
+    password: str
+
+
+class _Guard:
+    """Adds security headers and refuses large or unmeasured request bodies."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope["headers"])
+
+        async def send_with_headers(message) -> None:
+            if message["type"] == "http.response.start":
+                extra = dict(SECURITY_HEADERS)
+                if not scope["path"].startswith("/static/"):
+                    extra["cache-control"] = "no-store"
+                message["headers"] = [
+                    *message["headers"], *((k.encode(), v.encode()) for k, v in extra.items())
+                ]
+            await send(message)
+
+        if scope["path"] != "/api/upload":  # which counts its own bytes
+            length = headers.get(b"content-length", b"0")
+            if b"transfer-encoding" in headers or not length.isdigit() or int(length) > MAX_BODY:
+                response = JSONResponse({"detail": "request is too large"}, 413)
+                await response(scope, receive, send_with_headers)
+                return
+        await self.app(scope, receive, send_with_headers)
+
+
+def create_app(settings: Settings) -> FastAPI:
+    visitors = Visitors(settings)
+    templates = Jinja2Templates(HERE / "templates")
+    cookie = "__Host-lab" if settings.public else "lab"
+    failed_logins: deque[float] = deque(maxlen=MAX_FAILED_LOGINS)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        await run_in_threadpool(delete_abandoned, settings.root)
+
+        async def tidy() -> None:
+            while True:
+                await asyncio.sleep(30)
+                await run_in_threadpool(visitors.remove_idle)
+
+        task = asyncio.create_task(tidy())
+        yield
+        task.cancel()
+        await run_in_threadpool(visitors.remove_all)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.visitors = visitors
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts))
+    app.add_middleware(_Guard)
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+
+    # Who is asking
+
+    def reader(request: Request) -> Visitor:
+        visitor = visitors.get(request.cookies.get(cookie))
+        if visitor is None:
+            raise HTTPException(401, "your session has ended; reload the page")
+        return visitor
+
+    def same_site(request: Request) -> None:
+        origin = request.headers.get("origin")
+        if origin is not None and urlsplit(origin).netloc != request.headers.get("host"):
+            raise HTTPException(403, "request from another website")
+
+    def editor(
+        request: Request,
+        visitor: Annotated[Visitor, Depends(reader)],
+        x_lab_token: Annotated[str, Header()] = "",
+    ) -> Visitor:
+        same_site(request)
+        if not hmac.compare_digest(x_lab_token.encode(), visitor.token.encode()):
+            raise HTTPException(403, "reload the page and try again")
+        return visitor
+
+    Reader = Annotated[Visitor, Depends(reader)]
+    Editor = Annotated[Visitor, Depends(editor)]
+
+    def set_cookie(response: Response, visitor_id: str) -> None:
+        response.set_cookie(
+            cookie, visitor_id, httponly=True, secure=settings.public, samesite="lax", path="/"
+        )
+
+    @app.exception_handler(LabError)
+    def lab_error(_request: Request, exc: LabError) -> JSONResponse:
+        code = 409 if isinstance(exc, InvalidAction) else 503 if isinstance(exc, ServerBusy) else 400
+        return JSONResponse({"detail": str(exc)}, code)
+
+    # Pages
+
+    def page(request: Request) -> Response:
+        path = request.url.path
+        visitor_id = request.cookies.get(cookie)
+        visitor = visitors.get(visitor_id)
+        if visitor is None:
+            if settings.password is not None:
+                return RedirectResponse("/login", 303)
+            visitor_id, visitor = visitors.add()
+        context = {
+            "tabs": TABS, "path": path, "token": visitor.token, "login": settings.password is not None,
+        }
+        if path in PLANNED:
+            context["sprint"], context["plan"] = PLANNED[path]
+            response = templates.TemplateResponse(request, "planned.html", context)
+        else:
+            largest = min(settings.max_file_mib, settings.max_total_mib)
+            context.update(
+                sizes=[s // MIB for s in SINGLE_SIZES if s // MIB <= largest],
+                largest=largest,
+                max_total=settings.max_total_mib,
+                max_files=settings.max_files,
+                max_upload=settings.max_upload_mib,
+                max_quantity=MAX_QUANTITY,
+                seed=DEFAULT_SEED,
+                faults=[
+                    ("Silent: size and time stay the same", SILENT),
+                    ("Visible: a real change to the files", VISIBLE),
+                    ("Simulated: happens during the check", SIMULATED),
+                ],
+            )
+            response = templates.TemplateResponse(request, "experiment.html", context)
+        set_cookie(response, visitor_id)
+        return response
+
+    for path in TABS:
+        app.get(path)(page)
+
+    @app.get("/login")
+    def login_page(request: Request) -> Response:
+        if settings.password is None or visitors.get(request.cookies.get(cookie)):
+            return RedirectResponse("/", 303)
+        return templates.TemplateResponse(request, "login.html", {})
+
+    @app.post("/login")
+    def login(body: LoginBody, request: Request) -> Response:
+        same_site(request)
+        if settings.password is None:
+            raise HTTPException(404)
+        now = time.monotonic()
+        if len(failed_logins) == MAX_FAILED_LOGINS and now - failed_logins[0] < 60:
+            raise HTTPException(429, "too many wrong passwords; wait a minute")
+        if not hmac.compare_digest(body.password.encode(), settings.password.encode()):
+            failed_logins.append(now)
+            raise HTTPException(403, "wrong password")
+        visitor_id, _ = visitors.add()
+        response = JSONResponse({"ok": True})
+        set_cookie(response, visitor_id)
+        return response
+
+    @app.post("/logout")
+    def logout(request: Request, _visitor: Editor) -> Response:
+        visitors.remove(request.cookies[cookie])
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(cookie, secure=settings.public, httponly=True, samesite="lax")
+        return response
+
+    @app.get("/health")
+    def health() -> dict[str, bool]:
+        return {"ok": True}
+
+    # Actions: they start the work and return at once
+
+    @app.post("/api/generate", status_code=202)
+    def generate(body: GenerateBody, visitor: Editor) -> dict[str, bool]:
+        if body.size > settings.max_file_mib * MIB:
+            raise LabError(f"files may be up to {settings.max_file_mib} MiB here")
+        if body.count > settings.max_files:
+            raise LabError(f"a dataset may have up to {settings.max_files} files here")
+        spec = DatasetSpec(body.kind, body.size, body.count, body.seed)
+        if spec.total_size > settings.max_total_mib * MIB:
+            raise LabError(f"a dataset may be up to {settings.max_total_mib} MiB here")
+        visitor.start("generate", lambda: visitor.experiment.generate(spec))
+        return {"ok": True}
+
+    @app.post("/api/upload", status_code=202)
+    async def upload(request: Request, visitor: Editor, name: str = "") -> dict[str, bool]:
+        if "generate" not in visitor.allowed():
+            raise InvalidAction("reset the experiment before uploading a file")
+        limit = settings.max_upload_mib * MIB
+        copy = tempfile.TemporaryFile()  # deleted when closed
+        try:
+            size = 0
+            async for block in request.stream():
+                size += len(block)
+                if size > limit:
+                    raise HTTPException(413, f"uploads may be up to {settings.max_upload_mib} MiB")
+                await run_in_threadpool(copy.write, block)
+            copy.seek(0)
+
+            def save() -> None:
+                with copy:
+                    visitor.experiment.upload(name, copy)
+
+            visitor.start("generate", save)
+        except BaseException:
+            copy.close()
+            raise
+        return {"ok": True}
+
+    @app.post("/api/backup", status_code=202)
+    def backup(visitor: Editor) -> dict[str, bool]:
+        visitor.start("backup", visitor.experiment.create_backup)
+        return {"ok": True}
+
+    @app.post("/api/inject", status_code=202)
+    def inject(body: InjectBody, visitor: Editor) -> dict[str, bool]:
+        file = file_name(visitor.experiment, body.file_number)
+        spec = FaultSpec(body.fault, body.position, body.quantity, body.seed, file)
+        visitor.start("inject", lambda: visitor.experiment.inject_fault(spec))
+        return {"ok": True}
+
+    @app.post("/api/verify", status_code=202)
+    def verify(visitor: Editor) -> dict[str, bool]:
+        visitor.start("verify", visitor.experiment.verify)
+        return {"ok": True}
+
+    @app.post("/api/cancel")
+    def cancel(visitor: Editor) -> dict[str, bool]:
+        return {"ok": visitor.experiment.cancel()}
+
+    @app.post("/api/reset")
+    def reset(visitor: Editor) -> dict[str, bool]:
+        visitor.reset()
+        return {"ok": True}
+
+    # Results
+
+    @app.get("/api/state")
+    def state(visitor: Reader) -> dict[str, Any]:
+        return snapshot(visitor)
+
+    @app.get("/api/compare")
+    def compare_file(visitor: Reader, file_number: int | None = None) -> dict[str, Any]:
+        return compare(visitor, file_number)
+
+    @app.get("/api/log")
+    def download_log(visitor: Reader) -> Response:
+        lines = [f"{e.time} {e.level:7} {e.message}\n" for e in list(visitor.experiment.events)]
+        headers = {"content-disposition": 'attachment; filename="backupguard-lab.txt"'}
+        return PlainTextResponse("".join(lines), headers=headers)
+
+    @app.get("/api/events")
+    async def events(visitor: Reader) -> StreamingResponse:
+        """Send the state and the log to the page whenever they change."""
+        if visitor.streams >= MAX_STREAMS:
+            raise HTTPException(429, "too many open pages")
+
+        async def stream() -> AsyncIterator[str]:
+            visitor.streams += 1
+            try:
+                shown = log = None
+                sent, last = 0, time.monotonic()
+                while not visitor.closed:
+                    current = visitor.experiment.events
+                    if current is not log:  # a new list after every reset
+                        log, sent = current, 0
+                        yield _event("clear", {})
+                    new = log[sent:]
+                    if new:
+                        sent += len(new)
+                        yield _event("log", [[e.time, e.level, e.message] for e in new])
+                    text = _event("state", await run_in_threadpool(snapshot, visitor))
+                    if text != shown:
+                        shown = text
+                        yield text
+                        last = time.monotonic()
+                    elif time.monotonic() - last > HEARTBEAT_SECONDS:
+                        yield ": still here\n\n"
+                        last = time.monotonic()
+                    await asyncio.sleep(POLL_SECONDS)
+                yield _event("ended", {})
+            finally:
+                visitor.streams -= 1
+
+        return StreamingResponse(
+            stream(), media_type="text/event-stream", headers={"x-accel-buffering": "no"}
+        )
+
+    return app
+
+
+def _event(name: str, data: Any) -> str:
+    return f"event: {name}\ndata: {json.dumps(data)}\n\n"

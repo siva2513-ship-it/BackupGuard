@@ -1,0 +1,146 @@
+"""Each visitor has their own experiment, kept in memory while they use it."""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import threading
+import time
+from collections.abc import Callable
+
+from ..experiment import Experiment, InvalidAction, State
+from ..sandbox import LabError
+from .settings import Settings
+
+log = logging.getLogger(__name__)
+UNUSED_SECONDS = 60
+
+
+class ServerBusy(LabError):
+    """No free place now; trying again later may work."""
+
+
+class Visitor:
+    def __init__(self, settings: Settings, slots: threading.Semaphore) -> None:
+        self.experiment = Experiment(settings.root)
+        self.token = secrets.token_urlsafe(32)  # sent back with every change
+        self.message: str | None = None  # why the last action did not work
+        self.last_seen = time.monotonic()
+        self.streams = 0
+        self.closed = False
+        # Held while files are read or deleted, so the two never overlap.
+        self.lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._slots = slots
+        self._limit = settings.max_run_minutes * 60
+
+    @property
+    def busy(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def allowed(self) -> list[str]:
+        actions = self.experiment.allowed_actions()
+        # Between the end of a step and the end of its thread nothing may start.
+        return sorted(actions & {"cancel"} if self.busy else actions)
+
+    def start(self, action: str, call: Callable[[], object]) -> None:
+        """Run ``call`` in the background, if ``action`` is allowed now."""
+        with self.lock:
+            if self.closed or action not in self.allowed():
+                state = self.experiment.state.value
+                raise InvalidAction(f"cannot {action} while the experiment is {state}")
+            if not self._slots.acquire(blocking=False):
+                raise ServerBusy("the server is busy with another experiment; try again soon")
+            self.message = None
+            self._thread = threading.Thread(target=self._run, args=(call,), daemon=True)
+            self._thread.start()
+
+    def _run(self, call: Callable[[], object]) -> None:
+        timer = threading.Timer(self._limit, self._too_long)
+        timer.daemon = True
+        timer.start()
+        try:
+            call()
+        except LabError as exc:
+            self.message = str(exc)
+        except Exception:
+            log.exception("a Lab operation failed")
+            self.message = "unexpected error; see the log"
+        finally:
+            timer.cancel()
+            self._slots.release()
+
+    def _too_long(self) -> None:
+        if self.experiment.cancel():
+            self.experiment.log("WARNING", f"stopped: longer than {self._limit // 60} minutes")
+
+    def reset(self) -> None:
+        with self.lock:
+            if self.busy:
+                raise InvalidAction("cancel the running operation first")
+            self.experiment.reset()
+            self.message = None
+
+    def close(self) -> None:
+        """Stop whatever is running and delete the experiment."""
+        self.closed = True
+        self.experiment.cancel()
+        if self._thread:
+            self._thread.join(timeout=30)
+        try:
+            self.reset()
+        except (LabError, OSError):
+            log.exception("an experiment could not be deleted; it is removed at the next start")
+
+
+class Visitors:
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._slots = threading.Semaphore(settings.max_running)
+        self._by_id: dict[str, Visitor] = {}
+        self._lock = threading.Lock()
+
+    def add(self) -> tuple[str, Visitor]:
+        """Return a new visitor and the secret id for their cookie."""
+        with self._lock:
+            if len(self._by_id) >= self._settings.max_visitors:
+                self._drop_unused()
+            if len(self._by_id) >= self._settings.max_visitors:
+                raise ServerBusy("all places are taken; try again in a few minutes")
+            visitor_id = secrets.token_urlsafe(32)
+            visitor = self._by_id[visitor_id] = Visitor(self._settings, self._slots)
+            return visitor_id, visitor
+
+    def get(self, visitor_id: str | None) -> Visitor | None:
+        with self._lock:
+            visitor = self._by_id.get(visitor_id or "")
+        if visitor:
+            visitor.last_seen = time.monotonic()
+        return visitor
+
+    def remove(self, visitor_id: str) -> None:
+        with self._lock:
+            visitor = self._by_id.pop(visitor_id, None)
+        if visitor:
+            visitor.close()
+
+    def remove_idle(self) -> None:
+        oldest = time.monotonic() - self._settings.idle_minutes * 60
+        with self._lock:
+            idle = [i for i, v in self._by_id.items() if v.last_seen < oldest and not v.busy]
+        for visitor_id in idle:
+            self.remove(visitor_id)
+
+    def remove_all(self) -> None:
+        with self._lock:
+            everyone = list(self._by_id)
+        for visitor_id in everyone:
+            self.remove(visitor_id)
+
+    def _drop_unused(self) -> None:
+        """Free the places of visitors who left without starting anything."""
+        limit = time.monotonic() - UNUSED_SECONDS
+        for visitor_id, v in list(self._by_id.items()):
+            if v.experiment.state == State.IDLE and not v.streams and v.last_seen < limit:
+                v.closed = True
+                del self._by_id[visitor_id]

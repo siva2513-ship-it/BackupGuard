@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block main %}
+<h1 class="visually-hidden">Live Experiment</h1>
+
+<section class="lab-status mb-3" aria-label="Experiment state">
+  <span class="lab-badge idle" id="state" role="status">CONNECTING</span>
+  <span class="lab-muted mono" id="experiment-id"></span>
+  <span class="lab-problem" id="problem" role="alert" hidden></span>
+  <span class="ms-auto d-flex gap-2">
+    <button class="btn btn-sm btn-outline-warning" id="cancel" type="button" disabled>Cancel</button>
+    <button class="btn btn-sm btn-outline-light" id="reset" type="button" disabled>Reset experiment</button>
+  </span>
+</section>
+
+<div class="row g-3">
+  <div class="col-lg-4">
+    <form class="lab-card" id="dataset-form">
+      <h2><span class="step">1</span> Test files</h2>
+      <fieldset>
+        <label class="form-label" for="kind">Dataset</label>
+        <select class="form-select" id="kind">
+          <option value="single">One file</option>
+          <option value="many">Many files</option>
+          <option value="mixed">Mixed sizes</option>
+          <option value="edge">Difficult names and sizes</option>
+          <option value="upload">A copy of my own file</option>
+        </select>
+        <div class="mt-2" data-for="single many">
+          <label class="form-label" for="size">Size of each file</label>
+          <select class="form-select" id="size">
+            {% for size in sizes %}<option value="{{ size }}" {% if size == 10 %}selected{% endif %}>{% if size >= 1024 %}{{ size // 1024 }} GiB{% else %}{{ size }} MiB{% endif %}</option>
+            {% endfor %}<option value="custom">Custom</option>
+          </select>
+        </div>
+        <div class="mt-2" data-for="custom">
+          <label class="form-label" for="custom-size">Custom size in KiB</label>
+          <input class="form-control" id="custom-size" type="number" min="0" max="{{ largest * 1024 }}" value="64">
+        </div>
+        <div class="mt-2" data-for="many mixed">
+          <label class="form-label" for="count">Number of files (up to {{ max_files }})</label>
+          <input class="form-control" id="count" type="number" min="1" max="{{ max_files }}" value="20">
+        </div>
+        <div class="mt-2" data-for="upload">
+          <label class="form-label" for="upload">File (up to {{ max_upload }} MiB)</label>
+          <input class="form-control" id="upload" type="file">
+          <p class="lab-note">Only this copy is used. It is deleted when you reset.</p>
+        </div>
+        <div class="mt-2" data-for="single many mixed edge">
+          <label class="form-label" for="seed">Random seed</label>
+          <input class="form-control" id="seed" type="number" min="0" value="{{ seed }}">
+          <p class="lab-note">Synthetic random data. The same seed gives the same files. Up to {{ max_total }} MiB in total.</p>
+        </div>
+      </fieldset>
+      <button class="btn btn-primary w-100 mt-2" id="generate" disabled>Generate dataset</button>
+    </form>
+
+    <section class="lab-card mt-3">
+      <h2><span class="step">2</span> Backup</h2>
+      <button class="btn btn-primary w-100" id="backup" type="button" disabled>Create backup</button>
+      <dl class="lab-facts mt-3 mb-0" id="backup-facts" hidden></dl>
+    </section>
+
+    <form class="lab-card mt-3" id="fault-form">
+      <h2><span class="step">3</span> Damage</h2>
+      <label class="form-label" for="fault">Type</label>
+      <select class="form-select" id="fault">
+        {% for title, faults in faults %}<optgroup label="{{ title }}">
+          {% for id, name in faults.items() %}<option value="{{ id }}">{{ name }}</option>
+          {% endfor %}</optgroup>
+        {% endfor %}
+      </select>
+      <label class="form-label mt-2" for="file">File</label>
+      <select class="form-select" id="file"><option value="">Chosen by the seed</option></select>
+      <div data-fault="bit_flip whole_chunk chunk_boundary zero_fill truncate source_modified">
+        <label class="form-label mt-2" for="position">Position in the file: <output id="position-value" for="position">50%</output></label>
+        <input class="form-range" id="position" type="range" min="0" max="100" step="0.1" value="50">
+      </div>
+      <div data-fault="random_bits append">
+        <label class="form-label mt-2" for="quantity">Quantity (bits or bytes)</label>
+        <input class="form-control" id="quantity" type="number" min="1" max="{{ max_quantity }}" value="5">
+      </div>
+      <button class="btn btn-danger w-100 mt-3" id="inject" disabled>Inject damage</button>
+    </form>
+
+    <section class="lab-card mt-3">
+      <h2><span class="step">4</span> Check</h2>
+      <button class="btn btn-success w-100" id="verify" type="button" disabled>Run verification</button>
+      <p class="lab-note mb-0">Without damage, this is a healthy control.</p>
+    </section>
+  </div>
+
+  <div class="col-lg-8">
+    <section class="lab-card" aria-label="Verdicts">
+      <h2>Traditional check or BackupGuard</h2>
+      <div class="row g-3" id="verdicts">
+        <div class="col-md-4"><div class="verdict" id="verdict-timestamp"><h3>Timestamp only</h3><p class="verdict-text">Not run yet</p><dl class="lab-facts"></dl></div></div>
+        <div class="col-md-4"><div class="verdict" id="verdict-timestamp_and_size"><h3>Timestamp and size</h3><p class="verdict-text">Not run yet</p><dl class="lab-facts"></dl></div></div>
+        <div class="col-md-4"><div class="verdict" id="verdict-l3"><h3>BackupGuard L3</h3><p class="verdict-text">Not run yet</p><dl class="lab-facts"></dl></div></div>
+      </div>
+    </section>
+
+    <section class="lab-card mt-3">
+      <h2>Original, manifest and backup</h2>
+      <p class="lab-muted mono text-break mb-2" id="compare-file">Create a backup to compare its files.</p>
+      <div class="row g-3" id="compare" hidden>
+        <div class="col-md-4"><div class="copy"><h3>Original now</h3><dl class="lab-facts" id="compare-source"></dl></div></div>
+        <div class="col-md-4"><div class="copy"><h3>Signed manifest</h3><dl class="lab-facts" id="compare-manifest"></dl></div></div>
+        <div class="col-md-4"><div class="copy"><h3>Stored backup</h3><dl class="lab-facts" id="compare-stored"></dl></div></div>
+      </div>
+    </section>
+
+    <div class="row g-3 mt-0">
+      <div class="col-md-6"><section class="lab-card h-100">
+        <h2>What was really damaged</h2>
+        <p class="lab-note">Recorded by the Lab. L3 is never told this.</p>
+        <dl class="lab-facts mb-0" id="truth"><dt>Nothing yet</dt></dl>
+      </section></div>
+      <div class="col-md-6"><section class="lab-card h-100">
+        <h2>What L3 found</h2>
+        <p class="lab-note">L3 finds the damaged chunk, not the exact bit.</p>
+        <div id="found"><p class="lab-muted mb-0">Not checked yet</p></div>
+      </section></div>
+    </div>
+
+    <section class="lab-card mt-3">
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+        <h2 class="mb-0 me-auto">Live log</h2>
+        <label class="lab-note mb-0" for="level">Show</label>
+        <select class="form-select form-select-sm w-auto" id="level">
+          <option value="">All</option><option>INFO</option><option>SUCCESS</option><option>WARNING</option><option>ERROR</option>
+        </select>
+        <label class="lab-note mb-0"><input class="form-check-input me-1" id="follow" type="checkbox" checked>Follow</label>
+        <a class="btn btn-sm btn-outline-secondary" href="/api/log" download>Download</a>
+      </div>
+      <div class="lab-log mono" id="log" tabindex="0" aria-label="Log messages"></div>
+    </section>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/session.js" defer></script>
+<script src="/static/lab.js" defer></script>
+{% endblock %}
