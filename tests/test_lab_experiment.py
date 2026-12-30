@@ -40,7 +40,7 @@ def test_backup_is_real_and_the_clean_control_passes(exp):
     exp.generate(DatasetSpec("single", size=6 * MIB))
     source = _hashes(exp.box.folder("source"))
     summary = exp.create_backup()
-    assert exp.state == State.BACKUP_READY and exp.allowed_actions() == {"reset"}
+    assert exp.state == State.BACKUP_READY and exp.allowed_actions() == {"inject", "reset"}
     assert summary["files"] == 1 and summary["bytes"] == 6 * MIB and summary["chunks"] >= 2
     assert summary["manifest_version"] == 1 and summary["chunking_algorithms"] == [FASTCDC]
     assert summary["sha256"] == source == _hashes(exp.box.folder("source"))

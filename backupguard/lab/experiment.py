@@ -30,6 +30,7 @@ from .dataset_generator import (
     save_upload,
     space_needed,
 )
+from .fault_injector import FaultSpec, NotPossible, inject
 from .sandbox import LabError, Sandbox, require_space
 
 
@@ -48,10 +49,11 @@ class State(str, Enum):
 
 
 # action: (states it may start from, state while it runs, state afterwards)
-# Injecting and verifying a damaged backup are added in later sprints.
+# Verifying a damaged backup is added in a later sprint.
 ACTIONS = {
     "generate": ({State.IDLE}, State.GENERATING, State.DATASET_READY),
     "backup": ({State.DATASET_READY}, State.BACKING_UP, State.BACKUP_READY),
+    "inject": ({State.BACKUP_READY}, State.INJECTING, State.FAULT_INJECTED),
 }
 RUNNING = {State.GENERATING, State.BACKING_UP, State.INJECTING, State.VERIFYING}
 
@@ -76,6 +78,7 @@ class Experiment:
         self.events: list[Event] = []
         self.metrics: dict[str, float] = {}  # seconds per step
         self.backup_summary: dict[str, Any] | None = None
+        self.fault: dict[str, Any] | None = None  # never given to a verifier
         self._lock = threading.Lock()
         self._cancel = threading.Event()
 
@@ -119,28 +122,43 @@ class Experiment:
     def create_backup(self) -> dict[str, Any]:
         """Back up the source, then require a clean L3 check of the result."""
         with self._step("backup"):
-            box = self._box()
-            backup = engine.run_backup(box, self._cancel, lambda line: self.log("INFO", line))
-            if backup.exit_code != 0:
-                raise LabError(f"the backup ended with exit code {backup.exit_code}; see the log")
-            control = engine.run_verify(box, self._cancel, lambda line: self.log("INFO", line))
-            manifest = engine.read_manifest(box)
-            _require_clean(control, len(manifest.files))
-            self._record_time("backup", backup.seconds)
-            self._record_time("clean_control", control.seconds)
-            entries = manifest.files.values()
-            self.backup_summary = {
-                "files": len(manifest.files),
-                "bytes": sum(e.size for e in entries),
-                "chunks": sum(len(e.chunks) for e in entries),
-                "chunking_algorithms": sorted({e.chunking_algorithm for e in entries}),
-                "manifest_version": manifest.manifest_version,
-                "manifest_authenticated": True,  # read_manifest raises otherwise
-                "sha256": {path: e.sha256 for path, e in manifest.files.items()},
-                "control_bytes_read": control.audit["bytes_read"],
-            }
-        self.log("SUCCESS", f"backup ready; clean L3 control passed for {len(manifest.files)} files")
+            self._backup_and_check("backup", "clean_control")
+        files = self.backup_summary["files"]
+        self.log("SUCCESS", f"backup ready; clean L3 control passed for {files} files")
         return self.backup_summary
+
+    def inject_fault(self, spec: FaultSpec) -> dict[str, Any]:
+        """Damage the sandbox and return the record of what was changed."""
+        with self._step("inject"):
+            fault = inject(
+                self._box(), spec, lambda: self._backup_and_check("second_backup", "second_control")
+            )
+            atomic_write_json(self._box().folder("records") / "fault.json", fault)
+            self.fault = fault
+        self.log("WARNING", f"fault injected: {fault['description']}")
+        return fault
+
+    def _backup_and_check(self, backup_name: str, control_name: str) -> None:
+        box = self._box()
+        backup = engine.run_backup(box, self._cancel, lambda line: self.log("INFO", line))
+        if backup.exit_code != 0:
+            raise LabError(f"the backup ended with exit code {backup.exit_code}; see the log")
+        control = engine.run_verify(box, self._cancel, lambda line: self.log("INFO", line))
+        manifest = engine.read_manifest(box)
+        _require_clean(control, len(manifest.files))
+        self._record_time(backup_name, backup.seconds)
+        self._record_time(control_name, control.seconds)
+        entries = manifest.files.values()
+        self.backup_summary = {
+            "files": len(manifest.files),
+            "bytes": sum(e.size for e in entries),
+            "chunks": sum(len(e.chunks) for e in entries),
+            "chunking_algorithms": sorted({e.chunking_algorithm for e in entries}),
+            "manifest_version": manifest.manifest_version,
+            "manifest_authenticated": True,  # read_manifest raises otherwise
+            "sha256": {path: e.sha256 for path, e in manifest.files.items()},
+            "control_bytes_read": control.audit["bytes_read"],
+        }
 
     def cancel(self) -> bool:
         """Ask the running step to stop. Returns False if nothing is running."""
@@ -157,7 +175,7 @@ class Experiment:
                 raise InvalidAction("cancel the running operation first")
             if self.box:
                 self.box.delete()
-            self.box = self.error = self.backup_summary = None
+            self.box = self.error = self.backup_summary = self.fault = None
             self.events, self.metrics = [], {}
             self.state = State.IDLE
 
@@ -191,13 +209,18 @@ class Experiment:
             if self.state not in start:
                 raise InvalidAction(f"cannot {action} while the experiment is {self.state.value}")
             self._cancel.clear()
-            self.state = running
+            previous, self.state = self.state, running
         try:
             yield
             with self._lock:
                 if self._cancel.is_set():
                     raise Cancelled("cancelled")
                 self.state = done
+        except NotPossible as exc:  # nothing was changed
+            self.log("WARNING", str(exc))
+            with self._lock:
+                self.state = previous
+            raise
         except Cancelled:
             self._stop(State.CANCELLED, "WARNING", f"{action} cancelled")
             raise

@@ -69,7 +69,10 @@ class Sandbox:
             shutil.rmtree(long_path(path), ignore_errors=True)
             _release(lock)
             raise
-        return cls(experiment_id, path, lock, base64.b64encode(secrets.token_bytes(32)).decode())
+        return cls(experiment_id, path, lock, _new_key())
+
+    def replace_key(self) -> None:
+        self.key_b64 = _new_key()
 
     def folder(self, name: str) -> Path:
         if name not in FOLDERS:
@@ -153,6 +156,10 @@ def _prepare_root(root: Path | None) -> Path:
     if is_link(os.lstat(root)):
         raise SandboxError(f"the Lab folder is a link: {root}")
     return root
+
+
+def _new_key() -> str:
+    return base64.b64encode(secrets.token_bytes(32)).decode()
 
 
 def _lock(path: Path) -> FileLock:
