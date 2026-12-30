@@ -130,6 +130,7 @@ class StepProgress:
                 "cpu_percent": 100 * cpu / seconds if cpu is not None and seconds else None,
                 "peak_memory": self._peak_memory,
                 "cloud": dict(self.cloud),
+                "phases": dict(self.phases),
             }
 
     def snapshot(self) -> dict[str, Any]:

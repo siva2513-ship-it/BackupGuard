@@ -17,6 +17,7 @@ from ..sandbox import LabError
 from ..uploads import Uploads, WrongOffset
 from ..verification_adapter import S3
 from ..workspace import Workspace
+from .chunks import kept_chunk, kept_map, kept_sizes
 from .settings import Settings
 from .visitors import Visitor
 
@@ -173,6 +174,20 @@ def add_workspace_api(
         if found is None:
             raise HTTPException(404, "no such version")
         return Response(json.dumps(found.to_dict()), media_type="application/json")
+
+    @app.get("/api/library/{dataset}/chunks/{kind}")
+    def chunks(dataset: str, kind: Literal["local", "s3"], _visitor: Reader) -> dict[str, Any]:
+        return kept_map(workspace, dataset, kind)
+
+    @app.get("/api/library/{dataset}/chunk-sizes/{kind}")
+    def sizes(dataset: str, kind: Literal["local", "s3"], _visitor: Reader) -> dict[str, Any]:
+        return kept_sizes(workspace, dataset, kind)
+
+    @app.get("/api/library/{dataset}/chunks/{kind}/{number}")
+    def one_chunk(
+        dataset: str, kind: Literal["local", "s3"], number: int, _visitor: Reader
+    ) -> dict[str, Any]:
+        return kept_chunk(workspace, dataset, kind, number)
 
     @app.get("/api/audits")
     def audits(_visitor: Reader) -> dict[str, Any]:

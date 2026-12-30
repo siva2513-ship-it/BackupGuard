@@ -126,7 +126,7 @@ def test_whole_experiment(client):
     assert before["source"]["sha256"] == before["manifest"]["sha256"]
 
     done = client.do("verify")
-    assert done["state"] == "COMPLETED" and done["allowed"] == ["reset"]
+    assert done["state"] == "COMPLETED" and done["allowed"] == ["reset", "timestamps"]
     result = done["result"]
     assert [b["verdict"] for b in result["baselines"]] == ["no problem found"] * 2
     assert [b["outcome"] for b in result["baselines"]] == ["missed"] * 2

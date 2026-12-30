@@ -36,21 +36,25 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..dataset_generator import DEFAULT_SEED, MIB, SINGLE_SIZES, DatasetSpec
+from .. import scaling
 from ..benchmark import MAX_TRIALS, Plan, as_csv, environment
 from ..cloud import Cloud
 from ..cloud_store import STORED_FAULT
 from ..edge_cases import CASES, find
 from ..experiment import MODES, InvalidAction
-from ..fault_injector import CLOUD_ONLY, MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
+from ..fault_injector import CLOUD_ONLY, IN_CLOUD, MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
 from ..monitor import Monitor
 from ..sandbox import LabError, delete_abandoned
+from ..scaling import KINDS, Sweep
+from ..scoring import EXPECTED
 from ..stress import WORKLOADS, custom
+from ..uploads import MAX_PIECE
 from ..verification_adapter import S3
 from ..workspace import Workspace
 from .chunks import chunk, chunk_map, chunk_sizes
 from .content_api import add_content_api
 from .settings import Settings
-from .views import compare, edge_cases, faults, file_name, hide_path, snapshot, stress
+from .views import compare, edge_cases, faults, file_name, hide_path, snapshot, status, stress
 from .visitors import ServerBusy, Visitor, Visitors
 from .workspace_api import add_workspace_api, confirm_cloud
 
@@ -147,6 +151,14 @@ class BenchmarkBody(_Body):
     mix: str = "all"
     dataset: str = "mixed"
     seed: int = DEFAULT_SEED
+    storage: str = "local"
+    confirmed: bool = False
+
+
+class SweepBody(_Body):
+    kind: str
+    storage: str = "local"
+    confirmed: bool = False
 
 
 class LoginBody(_Body):
@@ -277,7 +289,9 @@ def create_app(settings: Settings) -> FastAPI:
             "login": settings.password is not None, "workspace": workspace is not None,
         }
         if path == "/benchmarks":
-            context.update(max_trials=MAX_TRIALS, seed=DEFAULT_SEED)
+            context.update(max_trials=MAX_TRIALS, seed=DEFAULT_SEED, kinds=KINDS)
+        elif path == "/settings":
+            context.update(settings=settings, max_piece=MAX_PIECE // MIB)
         elif path in ("/lab", "/faults", "/stress", "/datasets"):
             largest = min(settings.max_file_mib, settings.max_total_mib)
             context.update(
@@ -287,6 +301,8 @@ def create_app(settings: Settings) -> FastAPI:
                 max_files=settings.max_files,
                 max_upload=settings.max_upload_mib,
                 max_quantity=MAX_QUANTITY,
+                expected=EXPECTED,
+                in_cloud=IN_CLOUD,
                 seed=DEFAULT_SEED,
                 faults=[
                     ("Silent: size and time stay the same", SILENT),
@@ -403,6 +419,11 @@ def create_app(settings: Settings) -> FastAPI:
         visitor.start("inject", lambda: visitor.experiment.inject_fault(spec))
         return {"ok": True}
 
+    @app.post("/api/timestamps", status_code=202)
+    def check_timestamps(visitor: Editor) -> dict[str, bool]:
+        visitor.start("timestamps", visitor.experiment.check_timestamps)
+        return {"ok": True}
+
     @app.post("/api/verify", status_code=202)
     def verify(visitor: Editor) -> dict[str, bool]:
         visitor.start("verify", visitor.experiment.verify)
@@ -445,8 +466,41 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.post("/api/benchmark/run", status_code=202)
     def run_benchmark(body: BenchmarkBody, visitor: Editor) -> dict[str, bool]:
-        visitor.start_job(visitor.benchmark, Plan(body.trials, body.mix, body.dataset, body.seed))
+        plan = Plan(body.trials, body.mix, body.dataset, body.seed, body.storage)
+        if plan.storage == S3:
+            confirm_cloud(cloud, plan.upload_bytes, 4, body.confirmed,
+                          f"Run {plan.trials} benchmark trials with your S3 bucket")
+        visitor.start_job(visitor.benchmark, plan)
         return {"ok": True}
+
+    @app.post("/api/scaling/run", status_code=202)
+    def run_scaling(body: SweepBody, visitor: Editor) -> dict[str, bool]:
+        sweep = Sweep(body.kind, body.storage)
+        for _, _, dataset in sweep.points():
+            settings.check(dataset)
+        if sweep.upload_bytes:
+            confirm_cloud(cloud, sweep.upload_bytes, 3, body.confirmed,
+                          "Measure with your S3 bucket")
+        visitor.start_job(visitor.scaling, sweep)
+        return {"ok": True}
+
+    @app.post("/api/scaling/cancel")
+    def cancel_scaling(visitor: Editor) -> dict[str, bool]:
+        return {"ok": visitor.scaling.cancel()}
+
+    @app.get("/api/scaling")
+    def scaling_report(visitor: Reader) -> dict[str, Any]:
+        return {"busy": visitor.busy, **visitor.scaling.report()}
+
+    @app.get("/api/scaling/export")
+    def export_scaling(visitor: Reader, format: Literal["json", "csv"] = "json") -> Response:
+        results = visitor.scaling.results
+        if not results:
+            raise InvalidAction("there is no measurement to export yet")
+        name = {"content-disposition": f'attachment; filename="backupguard-scaling.{format}"'}
+        if format == "csv":
+            return Response(scaling.as_csv(results), 200, name, "text/csv")
+        return Response(json.dumps(results, indent=2), 200, name, "application/json")
 
     @app.post("/api/benchmark/cancel")
     def cancel_benchmark(visitor: Editor) -> dict[str, bool]:
@@ -490,6 +544,10 @@ def create_app(settings: Settings) -> FastAPI:
     @app.get("/api/state")
     def state(visitor: Reader) -> dict[str, Any]:
         return snapshot(visitor)
+
+    @app.get("/api/status")
+    def status_line(visitor: Reader) -> dict[str, Any]:
+        return status(visitor, settings, workspace, monitor)
 
     @app.get("/api/faults")
     def possible_faults(visitor: Reader) -> dict[str, Any]:

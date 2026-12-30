@@ -36,7 +36,7 @@ def test_l3_is_right_about_every_fault(exp, fault):
     exp.inject_fault(FaultSpec(fault, file=BIG))
     result = exp.verify()
     verdict = result["score"]
-    assert exp.state == State.COMPLETED and exp.allowed_actions() == {"reset"}
+    assert exp.state == State.COMPLETED and exp.allowed_actions() == {"reset", "timestamps"}
     assert verdict["correct"] and verdict["observed"] == [EXPECTED[fault]], verdict
     could_not_check = {"unreachable", "permission_denied", "interrupted", "source_changing"}
     assert verdict["outcome"] == ("inconclusive" if fault in could_not_check else "detected")

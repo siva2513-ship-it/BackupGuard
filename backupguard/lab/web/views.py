@@ -8,6 +8,8 @@ experiment is shown as ``<sandbox>`` so the page does not reveal the server's pa
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +21,7 @@ from ...status import VERIFIED
 from ...storage import StoreError, long_path
 from ..cloud import hide_identity
 from ..edge_cases import CASES
-from ..experiment import Experiment, InvalidAction, State
+from ..experiment import RUNNING, Experiment, InvalidAction, State
 from ..cloud_store import READ_FAULT, STORED_FAULT
 from ..fault_injector import CLOUD_ONLY, FAULTS, FaultSpec, NotPossible, why_not
 from ..sandbox import LabError, SandboxError, require_space
@@ -55,9 +57,59 @@ def snapshot(visitor: Visitor) -> dict[str, Any]:
         "files": sorted(manifest.files)[:MAX_FILES_LISTED] if manifest else [],
         "fault": _fault(exp.fault),
         "result": _result(exp),
+        "timestamps": _timestamps(exp),
+        "healthy_check": exp.healthy_check,
         "seconds": dict(exp.metrics),
         "usage": dict(exp.usage),
     }
+
+
+LOW_DISK, HIGH_MEMORY = 5 * 1024**3, 0.92
+
+
+def status(visitor: Visitor, settings: Settings, workspace: Any, monitor: Any) -> dict[str, Any]:
+    """The line at the top of every page."""
+    exp, warnings = visitor.experiment, []
+    folder = workspace.folder if workspace else settings.root or tempfile.gettempdir()
+    free = shutil.disk_usage(folder).free
+    if free < LOW_DISK:
+        warnings.append(f"only {free / 1024**3:.1f} GiB of disk space left")
+    if monitor.samples and monitor.samples[-1]["system_memory"] > HIGH_MEMORY * monitor.memory_total:
+        warnings.append("almost all memory is in use")
+    jobs = [visitor.running_job] if visitor.running_job else []
+    if exp.state in RUNNING:
+        jobs.append(exp.state.value.lower().replace("_", " "))
+    library = visitor.library.current if visitor.library and visitor.library.running else None
+    dataset = exp.dataset or {}
+    shown = {
+        "dataset": library["name"] if library else
+        dataset.get("name") or (f"synthetic, {dataset['kind']}" if dataset.get("kind") else None),
+        "backend": [t.kind for t in exp.targets], "jobs": jobs, "warnings": warnings,
+        "cloud": None, "notices": [],
+    }
+    if workspace:
+        config, test = workspace.cloud.config, workspace.cloud.last_test
+        shown["cloud"] = {"bucket": config.bucket, "enabled": config.enabled,
+                          "connected": test["connected"] if test else None}
+        shown["notices"] = workspace.activity.newest(30)
+    return shown
+
+
+def _timestamps(exp: Experiment) -> dict[str, Any] | None:
+    """The timestamp checks that were run on their own, for the page."""
+    if exp.timestamps is None:
+        return None
+    shown = {}
+    for kind, checks in exp.timestamps.items():
+        fault = exp.fault
+        if fault and fault["replica"] not in (None, kind):
+            fault = None
+        shown[kind] = [
+            {**b, "problems": b["problems"][:MAX_FINDINGS], "problem_count": len(b["problems"]),
+             "outcome": baseline_outcome(b["verdict"], fault)}
+            for b in checks
+        ]
+    return shown
 
 
 def _state_and_allowed(visitor: Visitor) -> tuple[State, list[str]]:
@@ -146,7 +198,7 @@ def compare(visitor: Visitor, number: int | None, replica: str | None = None) ->
         target = exp.target(replica or (exp.fault or {}).get("replica"))
         manifest = exp.manifests[target.kind]
         entry = manifest.files[path]
-        done = exp.state == State.COMPLETED and exp.result is not None
+        done = exp.result is not None
         checked = _replica(exp, target.kind) if done else None
         findings = [f for f in checked["l3"]["findings"] if f["file"] == path] if done else []
         # L3 gives the stored copy's key only in findings about that copy.
@@ -226,6 +278,9 @@ def _fault(fault: dict[str, Any] | None) -> dict[str, Any] | None:
     if fault is None:
         return None
     shown = {**fault, "changes": fault.get("changes", [])[:MAX_CHANGES]}
+    changes = fault.get("changes", [])
+    whole = len(changes) == fault.get("bytes_changed")
+    shown["bits_changed"] = sum(len(c["bits"]) for c in changes) if changes and whole else None
     shown["ranges"] = fault.get("ranges", [])[:MAX_CHANGES]
     shown.pop("cloud_fault", None)  # it can hold megabytes
     # Nanoseconds are too large for JavaScript numbers.

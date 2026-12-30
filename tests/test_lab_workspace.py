@@ -445,6 +445,29 @@ def test_no_answer_contains_a_secret(client, aws, files):  # noqa: F811
         assert secret.encode() not in kept
 
 
+def test_status_line_and_kept_chunks(client, files):
+    line = client.get("/api/status").json()
+    assert line["dataset"] is None and line["jobs"] == [] and line["cloud"]["connected"] is None
+    dataset = client.workspace.add(Source(files), "folder")
+    client.post(f"/api/library/{dataset}/backup", {"mode": "local"})
+    _job(client)
+    path = f"/api/library/{dataset}"
+    before = client.get(f"{path}/chunks/local").json()
+    assert before["checked"] is None and [s for s, _ in before["runs"]] == ["pending"]
+    assert client.get(f"{path}/chunks/local/0").json()["actual_sha256"] is None
+    client.post(f"{path}/verify", {})
+    _job(client)
+    after = client.get(f"{path}/chunks/local").json()
+    assert after["checked"] and [s for s, _ in after["runs"]] == ["matched"]
+    sizes = client.get(f"{path}/chunk-sizes/local").json()
+    assert len(sizes["lengths"]) == after["total"] and after["injected"] == []
+    one = client.get(f"{path}/chunks/local/0").json()
+    assert one["actual_sha256"] == one["expected_sha256"] and one["file_status"] == "VERIFIED"
+    assert client.get(f"{path}/chunks/s3").status_code == 400
+    assert client.get(f"{path}/chunks/local/999999").status_code == 400
+    assert client.get("/api/status").json()["notices"]
+
+
 def test_a_public_server_has_no_workspace(tmp_path):
     with pytest.raises(LabError):
         Settings(allowed_hosts=("lab.example",), password="x" * 12, workspace=tmp_path)

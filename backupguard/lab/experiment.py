@@ -53,6 +53,7 @@ class State(str, Enum):
     BACKING_UP = "BACKING_UP"
     BACKUP_READY = "BACKUP_READY"
     INJECTING = "INJECTING"
+    CHECKING_TIMESTAMPS = "CHECKING_TIMESTAMPS"
     FAULT_INJECTED = "FAULT_INJECTED"
     VERIFYING = "VERIFYING"
     COMPLETED = "COMPLETED"
@@ -64,11 +65,16 @@ class State(str, Enum):
 ACTIONS = {
     "generate": ({State.IDLE}, State.GENERATING, State.DATASET_READY),
     "backup": ({State.DATASET_READY}, State.BACKING_UP, State.BACKUP_READY),
-    "inject": ({State.BACKUP_READY}, State.INJECTING, State.FAULT_INJECTED),
+    # Also after a healthy check: see allowed_actions().
+    "inject": ({State.BACKUP_READY, State.COMPLETED}, State.INJECTING, State.FAULT_INJECTED),
+    # None: the state it was in before.
+    "timestamps": (
+        {State.BACKUP_READY, State.FAULT_INJECTED, State.COMPLETED}, State.CHECKING_TIMESTAMPS, None),
     # Without a fault this is a healthy control.
     "verify": ({State.BACKUP_READY, State.FAULT_INJECTED}, State.VERIFYING, State.COMPLETED),
 }
-RUNNING = {State.GENERATING, State.BACKING_UP, State.INJECTING, State.VERIFYING}
+RUNNING = {State.GENERATING, State.BACKING_UP, State.INJECTING, State.CHECKING_TIMESTAMPS,
+           State.VERIFYING}
 
 
 # Storage modes: the replicas a backup makes
@@ -102,6 +108,8 @@ class Experiment:
         self.backup_summary: dict[str, Any] | None = None
         self.fault: dict[str, Any] | None = None  # never given to a verifier
         self.result: dict[str, Any] | None = None
+        self.timestamps: dict[str, Any] | None = None  # of the timestamp checks alone
+        self.healthy_check: dict[str, Any] | None = None  # L3 before any damage
         self.targets: tuple[Target, ...] = ()  # the replicas, once a backup was started
         self.manifests: dict[str, Manifest] = {}  # the newest approved one of each replica
         self.checks: dict[str, StepProgress] = {}  # of the last check, for each replica
@@ -119,8 +127,13 @@ class Experiment:
         with self._lock:
             if self.state in RUNNING:
                 return {"cancel"}
-            allowed = {name for name, (start, _, _) in ACTIONS.items() if self.state in start}
+            allowed = {name for name in ACTIONS if self._may(name)}
             return allowed | ({"reset"} if self.state != State.IDLE else set())
+
+    def _may(self, action: str) -> bool:
+        if action == "inject" and self.fault:
+            return False  # one fault in each experiment, so that every result is clear
+        return self.state in ACTIONS[action][0]
 
     def log(self, level: str, message: str) -> None:
         event = Event(datetime.now(timezone.utc).isoformat(timespec="milliseconds"), level, message)
@@ -256,8 +269,30 @@ class Experiment:
             )
             atomic_write_json(self._box().folder("records") / "fault.json", fault)
             self.fault = fault
+            # They were about the undamaged backup.
+            self.result, self.timestamps, self.checks = None, None, {}
         self.log("WARNING", f"fault injected: {fault['description']}")
         return fault
+
+    def check_timestamps(self) -> dict[str, Any]:
+        """Run only the timestamp checks, as a tool without L3 would."""
+        with self._step("timestamps"):
+            self.timestamps = {
+                kind: [asdict(b) for b in checks] for kind, checks in self._timestamps().items()
+            }
+        for kind, checks in self.timestamps.items():
+            for b in checks:
+                self.log("SUCCESS", f"{kind}: {b['method'].replace('_', ' ')} check: {b['verdict']}")
+        return self.timestamps
+
+    def _timestamps(self) -> dict[str, list[baseline.BaselineResult]]:
+        return {
+            target.kind: [
+                baseline.check(self._box(), method, self._cloud_copies(target))
+                for method in (baseline.TIMESTAMP, baseline.TIMESTAMP_AND_SIZE)
+            ]
+            for target in self.targets
+        }
 
     def verify(self) -> dict[str, Any]:
         """Run the timestamp checks and L3 on the same files, then score L3."""
@@ -265,13 +300,7 @@ class Experiment:
             box, fault = self._box(), self.fault
             self.checks = {}
             # First, because a simulated fault may edit an original during L3.
-            timestamps = {
-                target.kind: [
-                    baseline.check(box, method, self._cloud_copies(target))
-                    for method in (baseline.TIMESTAMP, baseline.TIMESTAMP_AND_SIZE)
-                ]
-                for target in self.targets
-            }
+            timestamps = self._timestamps()
             replicas = [self._check(target, timestamps[target.kind]) for target in self.targets]
             # The one that was damaged is the one to show first.
             main = next((r for r in replicas if fault and r["kind"] == fault["replica"]), replicas[0])
@@ -284,6 +313,11 @@ class Experiment:
             }
             atomic_write_json(box.folder("records") / "result.json", result)
             self.result = result
+            if fault is None:
+                self.healthy_check = {
+                    "healthy": result["healthy"], "seconds": main["l3"]["seconds"],
+                    "files": len(self.manifest.files),
+                }
         outcome = result["score"]
         self.log(
             "SUCCESS" if outcome["correct"] else "ERROR",
@@ -374,6 +408,8 @@ class Experiment:
             "manifest_authenticated": True,  # read_manifest raises otherwise
             "sha256": {path: e.sha256 for path, e in manifest.files.items()},
             "control_bytes_read": control.audit["bytes_read"],
+            "manifest_bytes": (self._box().folder("state") / "manifests" / self.targets[0].dataset
+                               / f"v{manifest.manifest_version:06d}.json").stat().st_size,
             "replicas": [
                 {"kind": t.kind, "dataset": t.dataset,
                  "location": t.location if t.kind == S3 else None}
@@ -418,7 +454,7 @@ class Experiment:
             if self.box:
                 self.box.delete()
             self.box = self.error = self.dataset = self.backup_summary = None
-            self.fault = self.result = None
+            self.fault = self.result = self.timestamps = self.healthy_check = None
             self.targets, self.manifests, self.checks = (), {}, {}
             self.events, self.metrics, self.usage = [], {}, {}
             self.progress = None
@@ -474,7 +510,7 @@ class Experiment:
     def _step(self, action: str) -> Iterator[None]:
         start, running, done = ACTIONS[action]
         with self._lock:
-            if self.state not in start:
+            if self.state not in start or not self._may(action):
                 raise InvalidAction(f"cannot {action} while the experiment is {self.state.value}")
             self._cancel.clear()
             previous, self.state = self.state, running
@@ -483,7 +519,7 @@ class Experiment:
             with self._lock:
                 if self._cancel.is_set():
                     raise Cancelled("cancelled")
-                self.state = done
+                self.state = done or previous
         except NotPossible as exc:  # nothing was changed
             self.log("WARNING", str(exc))
             with self._lock:

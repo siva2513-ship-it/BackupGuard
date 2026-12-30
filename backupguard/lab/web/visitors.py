@@ -12,6 +12,7 @@ from ..benchmark import Benchmark
 from ..edge_cases import Suite
 from ..experiment import Experiment, InvalidAction, State
 from ..job import Job
+from ..scaling import Scaling
 from ..sandbox import LabError
 from ..stress import StressTest
 from ..workspace import Workspace, WorkspaceJob
@@ -35,7 +36,8 @@ class Visitor:
         # The other pages. They make their own sandboxes.
         self.suite = Suite(settings.root)
         self.stress = StressTest(settings.root)
-        self.benchmark = Benchmark(settings.root)
+        self.benchmark = Benchmark(settings.root, workspace.cloud if workspace else None)
+        self.scaling = Scaling(settings.root, workspace.cloud if workspace else None)
         self.library = WorkspaceJob(workspace) if workspace else None
         self.token = secrets.token_urlsafe(32)  # sent back with every change
         self.message: str | None = None  # why the last action did not work
@@ -68,7 +70,7 @@ class Visitor:
     @property
     def running_job(self) -> str | None:
         jobs = {"edge cases": self.suite, "stress test": self.stress, "benchmark": self.benchmark,
-                "dataset": self.library}
+                "scaling": self.scaling, "dataset": self.library}
         return next((name for name, job in jobs.items() if job and job.running), None)
 
     def stop_cloud(self) -> bool:
@@ -76,6 +78,9 @@ class Visitor:
         progress = self.experiment.progress
         if self.library and self.library.running and self.library.uses_cloud:
             return self.library.cancel()
+        for job in (self.benchmark, self.scaling):
+            if job.running and job.uses_cloud:
+                return job.cancel()
         if self.experiment.uses_cloud and progress and self.experiment.cancel():
             return True
         return False
@@ -123,7 +128,7 @@ class Visitor:
             self.experiment.log("WARNING", f"stopped: longer than {self._limit // 60} minutes")
 
     def _cancel_jobs(self) -> None:
-        for job in (self.suite, self.stress, self.benchmark, self.library):
+        for job in (self.suite, self.stress, self.benchmark, self.scaling, self.library):
             if job:
                 job.cancel()
 
