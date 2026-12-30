@@ -357,7 +357,7 @@ def create_app(settings: Settings) -> FastAPI:
         async def stream() -> AsyncIterator[str]:
             visitor.streams += 1
             try:
-                shown = log = None
+                shown = log = measured = None
                 sent, last = 0, time.monotonic()
                 while not visitor.closed:
                     current = visitor.experiment.events
@@ -379,6 +379,11 @@ def create_app(settings: Settings) -> FastAPI:
                     elif time.monotonic() - last > HEARTBEAT_SECONDS:
                         yield ": still here\n\n"
                         last = time.monotonic()
+                    progress = visitor.experiment.progress
+                    text = _event("progress", progress.snapshot() if progress else None)
+                    if text != measured:  # it stays the same when the step has ended
+                        measured = text
+                        yield text
                     await asyncio.sleep(POLL_SECONDS)
                 yield _event("ended", {})
             finally:

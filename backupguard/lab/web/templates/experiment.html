@@ -90,6 +90,18 @@
   </div>
 
   <div class="col-lg-8">
+    <section class="lab-card mb-3" id="progress-box" hidden>
+      <div class="d-flex align-items-center gap-2 mb-2">
+        <h2 class="mb-0 me-auto" id="progress-step"></h2>
+        <span class="mono" id="progress-share"></span>
+      </div>
+      <div class="progress" role="progressbar" aria-labelledby="progress-step" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="progress-bar" id="progress-bar"></div>
+      </div>
+      <dl class="lab-facts progress-facts" id="progress-facts"></dl>
+      <p class="lab-note mb-0">Counted while the real command runs. Processor: 100% is one core in full use.</p>
+    </section>
+
     <section class="lab-card" aria-label="Verdicts">
       <h2>Traditional check or BackupGuard</h2>
       <div class="row g-3" id="verdicts">
@@ -164,6 +176,17 @@
       </section></div>
     </div>
 
+    <section class="lab-card mt-3" id="usage-box" hidden>
+      <h2>Measured cost of each step</h2>
+      <div class="table-responsive" tabindex="0" role="group" aria-label="Cost of each step">
+        <table class="table table-sm mono mb-0">
+          <thead><tr><th scope="col">Step</th><th scope="col">Time</th><th scope="col">Data</th><th scope="col">Average speed</th><th scope="col">Average processor</th><th scope="col">Highest memory</th></tr></thead>
+          <tbody id="usage"></tbody>
+        </table>
+      </div>
+      <p class="lab-note mb-0">An L3 check reads every stored copy and every original. During a backup, memory includes the parts of the file that the system keeps in memory while it is split into chunks; the system can take those back when needed.</p>
+    </section>
+
     <section class="lab-card mt-3">
       <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
         <h2 class="mb-0 me-auto">Live log</h2>
@@ -183,5 +206,6 @@
 <script src="/static/session.js" defer></script>
 <script src="/static/chunk_map.js" defer></script>
 <script src="/static/bit_view.js" defer></script>
+<script src="/static/progress.js" defer></script>
 <script src="/static/lab.js" defer></script>
 {% endblock %}

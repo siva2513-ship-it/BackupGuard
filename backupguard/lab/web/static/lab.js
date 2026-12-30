@@ -117,6 +117,7 @@ function show(state) {
   showVerdicts(state.result);
   showTruth(state.fault);
   showFound(state.result);
+  progressView.usage(state.usage);
   chunkMap.update(state);
   bitView.update(state);
   compare();
@@ -217,6 +218,9 @@ async function compare() {
   const key = `${current.experiment_id} ${current.state} ${number}`;
   if (key === compared) return;
   compared = key;
+  /* Large files take a while: old values must not stand beside a new result. */
+  $("compare").hidden = true;
+  $("compare-file").textContent = "Reading the files…";
   const response = await fetch(`/api/compare${number === "" ? "" : `?file_number=${number}`}`);
   if (!response.ok) { compared = ""; return; }
   const { file, source, manifest, stored } = await response.json();
@@ -264,6 +268,7 @@ $("level").addEventListener("change", () => {
 
 const events = new EventSource("/api/events");
 events.addEventListener("state", (event) => show(JSON.parse(event.data)));
+events.addEventListener("progress", (event) => progressView.update(JSON.parse(event.data)));
 events.addEventListener("log", (event) => addLog(JSON.parse(event.data)));
 events.addEventListener("clear", () => $("log").replaceChildren());
 events.addEventListener("ended", () => { events.close(); location.reload(); });

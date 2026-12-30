@@ -100,6 +100,19 @@ def test_usage_is_measured_for_every_step(exp):
     assert exp.usage["generate"]["peak_memory"] is None  # runs in the server itself
 
 
+def test_only_the_given_process_is_measured():
+    """Not the server, nor another visitor's command."""
+    watch = StepProgress("test", 0, 0)
+    ballast = bytearray(b"1") * (300 * MIB)
+    process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        time.sleep(0.3)
+        watch.sample(process.pid)
+    finally:
+        process.communicate(b"\n")
+    assert len(ballast) and 0 < watch.summary()["peak_memory"] < 100 * MIB
+
+
 def test_memory_of_the_real_process_is_measured():
     """A process that uses 200 MiB must show up as such."""
     watch = StepProgress("test", 0, 0)

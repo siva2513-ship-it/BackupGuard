@@ -1,7 +1,8 @@
 """The chunk map: every chunk of the backup and what L3 said about it.
 
 A chunk is "matched" only if L3 finished reading its file and compared its
-hash. Until then it is "pending", and if L3 could not compare it, "unable".
+hash. Until then it is "pending", or "reading" once L3 has read bytes of it,
+and if L3 could not compare it, "unable".
 Chunks are numbered through the whole backup, in the manifest's file order.
 """
 
@@ -9,10 +10,11 @@ from __future__ import annotations
 
 import hashlib
 from bisect import bisect_right
+from dataclasses import dataclass, field
 from itertools import accumulate, groupby
 from typing import Any
 
-from ...manifest import Manifest
+from ...manifest import Manifest, ManifestEntry
 from ...status import CONTENT_MISMATCH, CORRUPTED, VERIFIED
 from ..experiment import Experiment, InvalidAction, State
 from ..fault_injector import NotPossible
@@ -20,17 +22,30 @@ from ..sandbox import SandboxError
 from ..scoring import damaged_chunks
 from .visitors import Visitor
 
-PENDING, MATCHED, MISMATCH, UNABLE = "pending", "matched", "mismatch", "unable"
+PENDING, READING = "pending", "reading"
+MATCHED, MISMATCH, UNABLE = "matched", "mismatch", "unable"
+
+
+@dataclass(frozen=True)
+class _Seen:
+    """What L3 has said so far."""
+
+    findings: dict[str, dict[str, Any]] = field(default_factory=dict)  # by file
+    offsets: dict[str, int] = field(default_factory=dict)  # bytes read, by stored copy
+    finished: bool = False
+
+    def knows(self, name: str) -> bool:
+        return self.finished or name in self.findings
 
 
 def chunk_map(visitor: Visitor) -> dict[str, Any]:
     """Return the state of every chunk, as ``[state, how many]`` runs."""
     exp, manifest = _ready(visitor)
     names, starts = _layout(manifest)
-    reported = _reported(exp)
+    seen = _seen(exp)
     states: list[str] = []
     for name in names:
-        states += _states(reported, name, len(manifest.files[name].chunks))
+        states += _states(seen, name, manifest.files[name])
     return {
         "total": len(states),
         "files": len(names),
@@ -41,7 +56,7 @@ def chunk_map(visitor: Visitor) -> dict[str, Any]:
 
 
 def chunk(visitor: Visitor, number: int) -> dict[str, Any]:
-    """Describe one chunk. Its present hash is calculated only after the check."""
+    """Describe one chunk. Its present hash is calculated only after L3 has judged it."""
     with visitor.lock:
         exp, manifest = _ready(visitor)
         names, starts = _layout(manifest)
@@ -52,7 +67,8 @@ def chunk(visitor: Visitor, number: int) -> dict[str, Any]:
         entry = manifest.files[name]
         index = number - starts[position]
         recorded = entry.chunks[index]
-        reported = _reported(exp)
+        seen = _seen(exp)
+        known = seen.knows(name)
         return {
             "number": number,
             "file": name,
@@ -62,9 +78,9 @@ def chunk(visitor: Visitor, number: int) -> dict[str, Any]:
             "last_byte": recorded["offset"] + recorded["length"] - 1,
             "length": recorded["length"],
             "expected_sha256": recorded["sha256"],
-            "actual_sha256": None if reported is None else _hash_now(exp, entry, recorded),
-            "state": _states(reported, name, len(entry.chunks))[index],
-            "file_status": None if reported is None else _status(reported, name),
+            "actual_sha256": _hash_now(exp, entry, recorded) if known else None,
+            "state": _states(seen, name, entry)[index],
+            "file_status": _status(seen, name) if known else None,
             "injected": number in _injected(exp, manifest, names, starts),
         }
 
@@ -88,20 +104,28 @@ def _layout(manifest: Manifest) -> tuple[list[str], list[int]]:
     return names, list(accumulate(counts, initial=0))
 
 
-def _reported(exp: Experiment) -> dict[str, dict[str, Any]] | None:
-    """Return L3's finding about each stored copy, or None before it has run."""
-    if exp.state != State.COMPLETED or exp.result is None:
-        return None
-    # Only findings about a stored copy have a key.
-    return {f["file"]: f for f in exp.result["l3"]["findings"] if f.get("key") and f["file"]}
+def _seen(exp: Experiment) -> _Seen:
+    state, progress, result = exp.state, exp.progress, exp.result
+    if state == State.COMPLETED and result is not None:
+        # Only findings about a stored copy have a key.
+        found = {f["file"]: f for f in result["l3"]["findings"] if f.get("key") and f["file"]}
+        return _Seen(found, finished=True)
+    # The clean control is also an L3 check, but not the one shown here.
+    if progress is None or progress.step != "verify":
+        return _Seen()
+    findings, offsets = progress.live()
+    # If the check was stopped, nothing is being read any more.
+    return _Seen(findings, offsets if state == State.VERIFYING else {})
 
 
-def _states(reported: dict[str, dict[str, Any]] | None, name: str, count: int) -> list[str]:
-    if reported is None:
-        return [PENDING] * count
-    finding = reported.get(name)
+def _states(seen: _Seen, name: str, entry: ManifestEntry) -> list[str]:
+    count = len(entry.chunks)
+    finding = seen.findings.get(name)
     if finding is None:
-        return [UNABLE] * count
+        if seen.finished:
+            return [UNABLE] * count
+        read = seen.offsets.get(entry.replicas[0]["key"], 0)
+        return [READING if c["offset"] < read else PENDING for c in entry.chunks]
     if finding["status"] == VERIFIED:
         return [MATCHED] * count
     # L3 fills in the observed version only after reading the whole copy. For
@@ -116,8 +140,8 @@ def _states(reported: dict[str, dict[str, Any]] | None, name: str, count: int) -
     return states
 
 
-def _status(reported: dict[str, dict[str, Any]], name: str) -> str:
-    return reported[name]["status"] if name in reported else "no result"
+def _status(seen: _Seen, name: str) -> str:
+    return seen.findings[name]["status"] if name in seen.findings else "no result"
 
 
 def _injected(

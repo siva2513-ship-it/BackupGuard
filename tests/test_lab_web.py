@@ -12,6 +12,8 @@ import uvicorn
 from backupguard.lab import verification_adapter as engine
 from backupguard.lab.fault_injector import FAULTS
 from backupguard.lab.sandbox import LabError
+from backupguard.lab.experiment import State
+from backupguard.lab.progress import StepProgress
 from backupguard.lab.web import app as app_module
 from backupguard.lab.web.app import create_app
 from backupguard.lab.web.settings import Settings
@@ -196,6 +198,24 @@ def test_impossible_fault_explains_itself_and_can_be_changed(client):
     state = client.do("inject", {"fault": "bit_flip"})
     assert state["state"] == "BACKUP_READY" and "needs a file" in state["message"]
     assert client.do("inject", {"fault": "missing"})["message"] is None
+
+
+def test_state_and_allowed_actions_belong_together(serve):
+    """A step that ends while the page is being told must not mix the two."""
+    url, app = serve()
+    client = Client(url).open()
+    client.do("generate", {"kind": "single", "size": 1000})
+    visitor = app.state.visitors.get(client.id)
+    real = visitor.allowed
+
+    def step_ends_first():
+        visitor.experiment.state = State.DATASET_READY
+        return real()
+
+    visitor.experiment.state = State.BACKING_UP
+    visitor.allowed = step_ends_first
+    shown = client.state()
+    assert (shown["state"], "backup" in shown["allowed"]) == ("DATASET_READY", True)
 
 
 def test_running_operation_can_be_cancelled(client, monkeypatch):
@@ -532,3 +552,79 @@ def test_the_password_is_not_given_to_the_commands(serve, monkeypatch):
     client.do("generate", {"kind": "single", "size": 10})
     env = engine._environment(app.state.visitors.get(client.id).experiment.box)
     assert PASSWORD not in env.values()
+
+
+# Live progress
+
+
+def test_chunks_follow_l3_while_it_runs(serve):
+    """Colours come only from what L3 has read and decided so far."""
+    url, app = serve()
+    client = Client(url).open()
+    _experiment(client)
+    exp = app.state.visitors.get(client.id).experiment
+    entry = exp.manifest.files["part-00/synthetic-00005.bin"]
+    key = entry.replicas[0]["key"]
+    total = client.get("/api/chunks").json()["total"]
+    first = next(n for n in range(total)
+                 if client.get(f"/api/chunks/{n}").json()["file"] == entry.path)
+    exp.state = State.VERIFYING
+    try:
+        # The clean control of the backup is not the check shown here.
+        assert exp.progress.step == "clean_control" and exp.progress.findings
+        assert set(_states(client)[1]) == {"pending"}
+
+        exp.progress = StepProgress("verify", 100, 6)
+        exp.progress.report({"bytes": 1, "files": 0, "findings": [],
+                             "offsets": {key: entry.chunks[1]["offset"] + 1}})
+        states = _states(client)[1]
+        assert [n for n, s in enumerate(states) if s == "reading"] == [first, first + 1]
+        assert states.count("pending") == total - 2
+        shown = client.get(f"/api/chunks/{first}").json()
+        assert shown["actual_sha256"] is None and shown["file_status"] is None
+
+        finding = {"file": entry.path, "key": key, "status": "CORRUPTED", "chunk_id": "1",
+                   "observed_version_id": "1"}
+        exp.progress.report({"bytes": 2, "files": 1, "findings": [finding], "offsets": {}})
+        states = _states(client)[1]
+        assert states[first:first + 2] == ["matched", "mismatch"]
+        assert client.get(f"/api/chunks/{first}").json()["file_status"] == "CORRUPTED"
+
+        exp.progress.report({"bytes": 3, "files": 1, "findings": [], "offsets": {
+            e.replicas[0]["key"]: e.size for e in exp.manifest.files.values()}})
+        assert "reading" in _states(client)[1]
+        exp.state = State.CANCELLED  # what was decided stays, the rest was not checked
+        states = _states(client)[1]
+        assert "reading" not in states and "pending" in states and states.count("mismatch") == 1
+    finally:
+        exp.state = State.CANCELLED
+
+
+def test_progress_is_sent_while_a_step_runs(client):
+    seen = []
+
+    def listen():
+        r = client.get("/api/events", stream=True)
+        name = None
+        for line in r.iter_lines(decode_unicode=True):
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: ") and name == "progress":
+                seen.append(json.loads(line[6:]))
+                if seen[-1] and seen[-1]["step"] == "verify" and not seen[-1]["running"]:
+                    r.close()
+                    return
+
+    client.do("generate", {"kind": "single", "size": 300 * MIB})
+    client.do("backup")
+    thread = threading.Thread(target=listen)
+    thread.start()
+    state = client.do("verify")
+    thread.join(20)
+    assert not thread.is_alive()
+    check = [p for p in seen if p["step"] == "verify"]
+    done = [p["done_bytes"] for p in check]
+    assert done == sorted(done) and done[-1] == check[-1]["total_bytes"] == 600 * MIB
+    assert any(0 < n < 600 * MIB for n in done)
+    assert check[-1]["peak_memory"] > MIB
+    assert set(state["usage"]) == {"generate", "backup", "clean_control", "verify"}

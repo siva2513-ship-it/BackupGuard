@@ -4,11 +4,14 @@
    the worst of them, so it is green only if every one of them matched. */
 
 const chunkMap = (() => {
-  const STATES = ["matched", "pending", "unable", "mismatch"]; /* best to worst */
+  const STATES = ["matched", "pending", "reading", "unable", "mismatch"]; /* best to worst */
   const LABELS = {
     matched: "Hash matched", mismatch: "Hash mismatch", unable: "Unable to compare", pending: "Not checked yet",
+    reading: "Being read",
   };
-  const COLORS = { matched: "#22C55E", mismatch: "#EF4444", unable: "#F59E0B", pending: "#64748B" };
+  const COLORS = { matched: "#22C55E", mismatch: "#EF4444", unable: "#F59E0B", pending: "#64748B", reading: "#06B6D4" };
+  const SETTLED = ["BACKUP_READY", "FAULT_INJECTED", "COMPLETED", "FAILED", "CANCELLED"];
+  const LIVE_PAUSE = 250;
   const LARGEST = 26, SMALLEST = 5, FEWEST = 12, HEIGHT = 208;
 
   const get = (id) => document.getElementById(id);
@@ -24,16 +27,25 @@ const chunkMap = (() => {
 
   async function update(state) {
     if (!state.backup) { key = ""; get("map-box").hidden = true; get("map-empty").hidden = false; return; }
-    /* While a step is running the last map stays: nothing new is known yet. */
-    if (!["BACKUP_READY", "FAULT_INJECTED", "COMPLETED"].includes(state.state)) return;
+    /* During a backup the last map stays. During the check it follows L3. */
+    const live = state.state === "VERIFYING";
+    if (!live && !SETTLED.includes(state.state)) return;
     const wanted = `${state.experiment_id} ${state.state}`;
     if (wanted === key) return;
     const sameBackup = key.split(" ")[0] === state.experiment_id;
     key = wanted;
-    const response = await fetch("/api/chunks");
-    if (!response.ok) { if (key === wanted) key = ""; return; }
+    if (!live) { if (!await load(wanted, sameBackup) && key === wanted) key = ""; return; }
+    while (key === wanted) {
+      await load(wanted, true);
+      await new Promise((done) => setTimeout(done, LIVE_PAUSE));
+    }
+  }
+
+  async function load(wanted, sameBackup) {
+    const response = await fetch("/api/chunks").catch(() => null);
+    if (!response?.ok) return false;
     const map = await response.json();
-    if (key !== wanted) return; /* something newer was asked for meanwhile */
+    if (key !== wanted) return true; /* something newer was asked for meanwhile */
     const sameSize = sameBackup && states.length === map.total;
     states = new Uint8Array(map.total);
     let at = 0;
@@ -48,6 +60,7 @@ const chunkMap = (() => {
     legend();
     draw();
     showSelected();
+    return true;
   }
 
   async function describe(chunk) {
@@ -110,13 +123,15 @@ const chunkMap = (() => {
   }
 
   /* Each state also has its own shape, because red, orange and green look
-     alike to some people: solid, crossed, hollow. */
+     alike to some people: solid, crossed, hollow, half filled. */
   function drawSquare(c, x, y, side, state, damaged, chosen) {
     c.fillStyle = c.strokeStyle = COLORS[state];
     const line = side > 8 ? 2 : 1;
     if (state === "unable") {
       c.lineWidth = line;
       c.strokeRect(x + line / 2, y + line / 2, side - line, side - line);
+    } else if (state === "reading") {
+      c.fillRect(x, y + Math.floor(side / 2), side, Math.ceil(side / 2));
     } else {
       c.fillRect(x, y, side, side);
     }
@@ -156,7 +171,7 @@ const chunkMap = (() => {
   function legend() {
     const totals = new Array(STATES.length).fill(0);
     for (const state of states) totals[state]++;
-    const items = ["pending", "matched", "mismatch", "unable"].map((name) => item(name, LABELS[name], totals[STATES.indexOf(name)]));
+    const items = ["pending", "reading", "matched", "mismatch", "unable"].map((name) => item(name, LABELS[name], totals[STATES.indexOf(name)]));
     items.push(item("injected", "Damaged by the Lab (L3 is not told)", injected.size));
     get("map-legend").replaceChildren(...items);
     const wrong = totals[STATES.indexOf("mismatch")];

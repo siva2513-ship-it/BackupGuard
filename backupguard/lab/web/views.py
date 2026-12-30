@@ -31,10 +31,11 @@ UNVERIFIED = "UNVERIFIED"  # shown until L3 has given its answer
 
 def snapshot(visitor: Visitor) -> dict[str, Any]:
     exp = visitor.experiment
+    state, allowed = _state_and_allowed(visitor)
     box, summary, manifest = exp.box, exp.backup_summary, exp.manifest
     return {
-        "state": exp.state.value,
-        "allowed": visitor.allowed(),
+        "state": state.value,
+        "allowed": allowed,
         "message": hide_path(exp, visitor.message) if visitor.message else None,
         "experiment_id": box.experiment_id if box else None,
         "dataset": exp.dataset,
@@ -43,7 +44,17 @@ def snapshot(visitor: Visitor) -> dict[str, Any]:
         "fault": _fault(exp.fault),
         "result": _result(exp),
         "seconds": dict(exp.metrics),
+        "usage": dict(exp.usage),
     }
+
+
+def _state_and_allowed(visitor: Visitor) -> tuple[State, list[str]]:
+    """Read both again if a step ended in between, so that they belong together."""
+    while True:
+        state = visitor.experiment.state
+        allowed = visitor.allowed()
+        if visitor.experiment.state == state:
+            return state, allowed
 
 
 def file_name(exp: Experiment, number: int | None) -> str | None:
