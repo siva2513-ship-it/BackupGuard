@@ -41,7 +41,7 @@ purpose, and shows whether the real verifier notices.
 | 4 | Web page and live controls | Done |
 | 5 | Chunk map and bit view | Done |
 | 6 | Live progress, CPU and memory | Done |
-| 7 | 30 edge cases | |
+| 7 | 30 edge cases | Done |
 | 8 | Stress tests and benchmark | |
 | 9 | Regression run, polish, setup and demo guide | |
 
@@ -255,3 +255,42 @@ pass too, except 13 tests of Windows-only behaviour, which are skipped.
 
 New dependency: `psutil`. Files: `progress.py`, `worker.py` (rewritten),
 `web/static/progress.js`; adapter, experiment, chunk map, page and `app.py` extended.
+
+## Sprint 7 results (2026-12-31)
+
+**The page:** 30 cards in 7 groups, each with a test ID, description, expected
+and actual status, time, result, evidence and a run button; "Run all tests" and
+"Cancel" for the whole set. The evidence can be downloaded as JSON.
+
+**The cases** follow the fault classes F1 to F11 and the statuses of
+`ARCHITECTURE.md` (sections 6.2 and 17.2); the list of 30 was chosen here,
+because the request did not name them.
+
+| Group | Cards |
+|---|---|
+| Healthy backups | 5 |
+| Silent damage | 7 |
+| Stored file replaced or lost | 6 |
+| Originals that no longer match | 4 |
+| Manifest that cannot be trusted | 3 |
+| Check that cannot finish | 3 |
+| Not built yet | 2 |
+
+**Result:** 28 passed, 0 failed, 2 `NOT IMPLEMENTED` (restore; L1 and L2), in
+about 30 seconds on the development laptop.
+
+- Each case is a whole experiment in its own sandbox: files, backup, clean control, damage, L3. The sandbox is deleted afterwards; the evidence stays in memory until the visitor leaves.
+- A case passes only if L3 reports exactly the expected status and no false alarm. Tests change L3's answer on purpose and require the card to say `FAILED`.
+- For the three checks that cannot finish, passing means that L3 said so. They are not detections.
+- Three cards (EC-22, EC-27, EC-28) use simulated faults and are labelled so.
+- A test fails as soon as restore, L1 or L2 exist, so that their cards get real tests.
+- A visitor runs one thing at a time, on either page.
+
+**Added fault:** "Unrelated content written over the stored file" (F6), also on
+the Live Experiment page. That makes 24 faults.
+
+Tests: 320 for the Lab, 482 existing ones, all passing on Windows. On Linux all
+pass too, except 13 tests of Windows-only behaviour, which are skipped.
+
+Files: `edge_cases.py`, `web/templates/edge_cases.html`, `web/static/edge_cases.js`;
+fault injector, scoring, visitors, views and `app.py` extended.
