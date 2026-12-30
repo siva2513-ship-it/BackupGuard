@@ -1,0 +1,227 @@
+"""One experiment: its state, its log, and the steps that move it forward.
+
+Every step checks that it is allowed in the current state, so two operations
+can never run at once. Steps block until they finish; ``cancel`` may be called
+from another thread.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from ..status import VERIFIED
+from ..storage import atomic_write_json
+from . import verification_adapter as engine
+from .dataset_generator import (
+    MAX_UPLOAD_SIZE,
+    Cancelled,
+    DatasetSpec,
+    Progress,
+    generate,
+    save_upload,
+    space_needed,
+)
+from .sandbox import LabError, Sandbox, require_space
+
+
+class State(str, Enum):
+    IDLE = "IDLE"
+    GENERATING = "GENERATING"
+    DATASET_READY = "DATASET_READY"
+    BACKING_UP = "BACKING_UP"
+    BACKUP_READY = "BACKUP_READY"
+    INJECTING = "INJECTING"
+    FAULT_INJECTED = "FAULT_INJECTED"
+    VERIFYING = "VERIFYING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+# action: (states it may start from, state while it runs, state afterwards)
+# Injecting and verifying a damaged backup are added in later sprints.
+ACTIONS = {
+    "generate": ({State.IDLE}, State.GENERATING, State.DATASET_READY),
+    "backup": ({State.DATASET_READY}, State.BACKING_UP, State.BACKUP_READY),
+}
+RUNNING = {State.GENERATING, State.BACKING_UP, State.INJECTING, State.VERIFYING}
+
+
+class InvalidAction(LabError):
+    """The action is not allowed in the current state."""
+
+
+@dataclass(frozen=True)
+class Event:
+    time: str
+    level: str  # INFO, SUCCESS, WARNING or ERROR
+    message: str
+
+
+class Experiment:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = root
+        self.state = State.IDLE
+        self.box: Sandbox | None = None
+        self.error: str | None = None
+        self.events: list[Event] = []
+        self.metrics: dict[str, float] = {}  # seconds per step
+        self.backup_summary: dict[str, Any] | None = None
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+
+    def allowed_actions(self) -> set[str]:
+        with self._lock:
+            if self.state in RUNNING:
+                return {"cancel"}
+            allowed = {name for name, (start, _, _) in ACTIONS.items() if self.state in start}
+            return allowed | ({"reset"} if self.state != State.IDLE else set())
+
+    def log(self, level: str, message: str) -> None:
+        event = Event(datetime.now(timezone.utc).isoformat(timespec="milliseconds"), level, message)
+        with self._lock:
+            self.events.append(event)
+            if self.box:
+                path = self.box.folder("records") / "events.jsonl"
+                with open(path, "a", encoding="utf-8") as out:
+                    out.write(json.dumps(asdict(event)) + "\n")
+
+    def generate(self, spec: DatasetSpec, progress: Progress | None = None) -> None:
+        """Create a new sandbox and fill its source folder."""
+        files = spec.files()
+
+        def fill(source: Path) -> None:
+            generate(spec, source, self._cancel, progress)
+
+        config = {"dataset": asdict(spec), "content": "synthetic random data"}
+        self._make_dataset(space_needed(files), config, fill)
+        self.log("SUCCESS", f"generated {len(files)} files, {spec.total_size} bytes, seed {spec.seed}")
+
+    def upload(self, name: str, stream: BinaryIO) -> None:
+        """Create a new sandbox with a copy of one uploaded file."""
+        config = {"dataset": {"kind": "upload"}, "content": "copy of an uploaded file"}
+        self._make_dataset(
+            space_needed([("upload", MAX_UPLOAD_SIZE)]),
+            config,
+            lambda source: save_upload(name, stream, source, self._cancel),
+        )
+        self.log("SUCCESS", "saved a copy of the uploaded file")
+
+    def create_backup(self) -> dict[str, Any]:
+        """Back up the source, then require a clean L3 check of the result."""
+        with self._step("backup"):
+            box = self._box()
+            backup = engine.run_backup(box, self._cancel, lambda line: self.log("INFO", line))
+            if backup.exit_code != 0:
+                raise LabError(f"the backup ended with exit code {backup.exit_code}; see the log")
+            control = engine.run_verify(box, self._cancel, lambda line: self.log("INFO", line))
+            manifest = engine.read_manifest(box)
+            _require_clean(control, len(manifest.files))
+            self._record_time("backup", backup.seconds)
+            self._record_time("clean_control", control.seconds)
+            entries = manifest.files.values()
+            self.backup_summary = {
+                "files": len(manifest.files),
+                "bytes": sum(e.size for e in entries),
+                "chunks": sum(len(e.chunks) for e in entries),
+                "chunking_algorithms": sorted({e.chunking_algorithm for e in entries}),
+                "manifest_version": manifest.manifest_version,
+                "manifest_authenticated": True,  # read_manifest raises otherwise
+                "sha256": {path: e.sha256 for path, e in manifest.files.items()},
+                "control_bytes_read": control.audit["bytes_read"],
+            }
+        self.log("SUCCESS", f"backup ready; clean L3 control passed for {len(manifest.files)} files")
+        return self.backup_summary
+
+    def cancel(self) -> bool:
+        """Ask the running step to stop. Returns False if nothing is running."""
+        with self._lock:
+            if self.state not in RUNNING:
+                return False
+            self._cancel.set()
+            return True
+
+    def reset(self) -> None:
+        """Delete the sandbox and start over."""
+        with self._lock:
+            if self.state in RUNNING:
+                raise InvalidAction("cancel the running operation first")
+            if self.box:
+                self.box.delete()
+            self.box = self.error = self.backup_summary = None
+            self.events, self.metrics = [], {}
+            self.state = State.IDLE
+
+    def _make_dataset(
+        self, needed: int, config: dict[str, Any], fill: Callable[[Path], object]
+    ) -> None:
+        require_space(needed, self.root)
+        with self._step("generate"):
+            box = Sandbox.create(self.root)
+            with self._lock:
+                self.box = box
+            config = {"experiment_id": box.experiment_id, **config}
+            atomic_write_json(box.folder("records") / "config.json", config)
+            started = time.perf_counter()
+            fill(box.folder("source"))
+            self._record_time("generate", time.perf_counter() - started)
+
+    def _box(self) -> Sandbox:
+        if self.box is None:
+            raise InvalidAction("there is no dataset yet")
+        return self.box
+
+    def _record_time(self, step: str, seconds: float) -> None:
+        self.metrics[step] = seconds
+        atomic_write_json(self._box().folder("records") / "metrics.json", {"seconds": self.metrics})
+
+    @contextmanager
+    def _step(self, action: str) -> Iterator[None]:
+        start, running, done = ACTIONS[action]
+        with self._lock:
+            if self.state not in start:
+                raise InvalidAction(f"cannot {action} while the experiment is {self.state.value}")
+            self._cancel.clear()
+            self.state = running
+        try:
+            yield
+            with self._lock:
+                if self._cancel.is_set():
+                    raise Cancelled("cancelled")
+                self.state = done
+        except Cancelled:
+            self._stop(State.CANCELLED, "WARNING", f"{action} cancelled")
+            raise
+        except BaseException as exc:
+            self._stop(State.FAILED, "ERROR", f"{action} failed: {exc}")
+            raise
+
+    def _stop(self, state: State, level: str, message: str) -> None:
+        try:
+            self.log(level, message)
+        except OSError:
+            pass  # for example a full disk: the state below still changes
+        with self._lock:
+            self.error, self.state = message, state
+
+
+def _require_clean(control: engine.VerifyResult, files: int) -> None:
+    """Raise unless L3 itself reported every file as intact and up to date."""
+    audit = control.audit
+    clean = (
+        control.exit_code == 0
+        and audit["files_expected"] == audit["files_verified"] == files
+        and audit["source_files"] == audit["source_files_protected"] == files
+        and all(f["status"] == VERIFIED for f in audit["findings"])
+    )
+    if not clean:
+        raise LabError("the clean control failed, so no fault may be injected; see the log")
