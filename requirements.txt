@@ -1,0 +1,20 @@
+# BackupGuard dependencies (minimum versions, per 10_Appendix_API_Reference.md section 8)
+python-dateutil>=2.8.2
+# S3Store needs conditional PutObject (IfNoneMatch)
+boto3>=1.36.0
+botocore>=1.36.0
+fastapi>=0.109.0
+uvicorn>=0.27.0
+jinja2>=3.1.2
+apscheduler>=3.10.4
+filelock>=3.13.0
+pyyaml>=6.0.1
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+moto[all]>=5.0.0
+# FastCDC content-defined chunking (pinned for reproducible benchmarks).
+# If Windows Application Control blocks its compiled module, it falls back to
+# slow pure Python with the same chunks.
+fastcdc==1.7.0
+# pyfastcdc is an alternative binding; install only if the compiled module is allowed
+# pyfastcdc>=0.3.2
