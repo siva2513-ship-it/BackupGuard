@@ -1,0 +1,422 @@
+"""Tests for the L3 deep check (FR-07; AC-05, AC-06, AC-07, AC-10, AC-20)."""
+
+from __future__ import annotations
+
+import base64
+import errno
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import backupguard.verify as verify_module
+from backupguard.cli import main
+from backupguard.manifest import KeyStore, ManifestStore
+from backupguard.storage import LocalDirStore, StoreError, StorePermissionDenied, StoreUnreachable
+
+KEY_B64 = base64.b64encode(b"a" * 32).decode()
+MIB = 1024 * 1024
+
+
+def damage(path: Path, offset: int = 0) -> None:
+    """Flip one bit and restore the times, as silent corruption would look."""
+    times = path.stat()
+    with open(path, "r+b") as fh:
+        fh.seek(offset)
+        byte = fh.read(1)[0]
+        fh.seek(offset)
+        fh.write(bytes([byte ^ 1]))
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+def snapshot(folder: Path) -> dict[str, tuple[bytes, int]]:
+    return {
+        str(p.relative_to(folder)): (p.read_bytes(), p.stat().st_mtime_ns)
+        for p in folder.rglob("*")
+        if p.is_file()
+    }
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch, capsys) -> SimpleNamespace:
+    """A backed-up source with a small, a large and an empty file."""
+    work, source, store = tmp_path / "work", tmp_path / "my source", tmp_path / "store"
+    work.mkdir()
+    source.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("HMAC_KEY_ID", "k1")
+    monkeypatch.setenv("HMAC_KEY_B64", KEY_B64)
+    monkeypatch.setattr(verify_module, "RETRY_DELAY", 0)
+    (source / "a.txt").write_bytes(b"aaa")
+    (source / "big.bin").write_bytes(random.Random(42).randbytes(5 * MIB))
+    (source / "empty").write_bytes(b"")
+    root = store / "backups" / "ds"
+
+    def backup(*options: str) -> int:
+        return main(["backup", str(source), str(store), "--dataset", "ds", *options])
+
+    def verify() -> tuple[int, str]:
+        capsys.readouterr()
+        code = main(["verify", "ds", "--level", "L3"])
+        captured = capsys.readouterr()
+        return code, captured.out + captured.err
+
+    def manifest():
+        keystore = KeyStore()
+        keystore.add_key("k1", KEY_B64)
+        return ManifestStore(root / "manifests", keystore, "ds").read_latest_manifest()
+
+    def findings() -> list[dict]:
+        newest = sorted((work / "state/audits/ds").glob("*.json"))[-1]
+        return json.loads(newest.read_text())["findings"]
+
+    assert backup() == 0
+    return SimpleNamespace(
+        source=source, store=store, root=root, work=work, data=root / "data/v000001",
+        backup=backup, verify=verify, manifest=manifest, findings=findings,
+        status=lambda name: [f["status"] for f in findings() if f["file"] == name],
+    )
+
+
+# ------------------------------------------------------------------ detection
+
+
+def test_healthy_backup_is_verified_and_nothing_is_written_to_it(env):
+    before = snapshot(env.store), snapshot(env.source)
+    code, out = env.verify()
+    assert code == 0
+    assert "3 VERIFIED" in out and "5.0 MiB read" in out
+    assert (snapshot(env.store), snapshot(env.source)) == before
+
+
+def test_silent_damage_is_found_in_the_right_chunk(env):
+    chunks = env.manifest().files["big.bin"].chunks
+    assert len(chunks) > 2
+    target = env.data / "big.bin"
+    before = target.stat()
+    damage(target, chunks[1]["offset"] + 10)
+    after = target.stat()
+    # A timestamp check sees nothing, and neither does the next backup.
+    assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+    assert env.backup() == 0
+
+    code, out = env.verify()
+    assert code == 1
+    end = chunks[1]["offset"] + chunks[1]["length"] - 1
+    assert f"CORRUPTED: big.bin: 1 of {len(chunks)} chunks damaged" in out
+    assert f"chunk 1: bytes {chunks[1]['offset']}-{end}" in out
+    assert "Do not delete your original or other copies" in out
+    assert env.status("a.txt") == ["VERIFIED"]
+
+
+def test_every_random_bit_flip_is_located(env):
+    chunks = env.manifest().files["big.bin"].chunks
+    target = env.data / "big.bin"
+    rng = random.Random(7)
+    offsets = [0, 5 * MIB - 1, chunks[1]["offset"], chunks[1]["offset"] - 1, MIB, MIB - 1]
+    for offset in offsets + [rng.randrange(5 * MIB) for _ in range(14)]:
+        damage(target, offset)
+        assert env.verify()[0] == 1
+        (finding,) = [f for f in env.findings() if f["file"] == "big.bin"]
+        start, end = map(int, finding["byte_range"].split("-"))
+        chunk = chunks[int(finding["chunk_id"])]
+        assert (start, end - start + 1) == (chunk["offset"], chunk["length"])
+        assert start <= offset <= end
+        damage(target, offset)  # flip it back
+    assert env.verify()[0] == 0
+
+
+@pytest.mark.parametrize("size", [0, 100, 5 * MIB + 9])
+def test_wrong_size_is_reported(env, size: int):
+    os.truncate(env.data / "big.bin", size)
+    code, out = env.verify()
+    assert code == 1
+    assert "CONTENT_MISMATCH: big.bin: " in out
+    assert f"size is {size} bytes instead of {5 * MIB}" in out
+    (finding,) = [f for f in env.findings() if f["file"] == "big.bin"]
+    every_chunk = ",".join(str(i) for i in range(len(env.manifest().files["big.bin"].chunks)))
+    assert finding["chunk_id"] == (every_chunk if size < 5 * MIB else None)
+
+
+def test_missing_copy(env):
+    (env.data / "a.txt").unlink()
+    code, out = env.verify()
+    assert code == 1 and "MISSING: a.txt" in out
+
+
+def test_older_version_put_back_is_stale(env):
+    (env.source / "a.txt").write_bytes(b"new")
+    assert env.backup() == 0
+    shutil.copyfile(env.data / "a.txt", env.root / "data/v000002/a.txt")
+    code, out = env.verify()
+    assert code == 1 and "STALE: a.txt" in out
+
+
+def test_replaced_and_rewritten_copies(env):
+    (env.data / "a.txt").write_bytes(b"zzz")
+    os.utime(env.data / "big.bin", ns=(1, 10**18))
+    assert env.verify()[0] == 1
+    assert env.status("a.txt") == ["CONTENT_MISMATCH"]
+    assert env.status("big.bin") == ["VERIFIED"]
+
+
+# ------------------------------------------------------------------ what to do
+
+
+def test_printed_command_stores_a_fresh_copy_and_keeps_the_damaged_one(env):
+    damage(env.data / "a.txt")
+    damaged = (env.data / "a.txt").read_bytes()
+    code, out = env.verify()
+    assert code == 1 and "Your original is healthy" in out
+    command = re.search(r"python -m backupguard (.*)", out)[1]
+    assert main(shlex.split(command.replace("\\", "/"))) == 0
+
+    assert (env.root / "data/v000002/a.txt").read_bytes() == b"aaa"
+    assert (env.data / "a.txt").read_bytes() == damaged  # never deleted or changed
+    assert env.verify()[0] == 0
+
+
+def test_damaged_original_is_never_offered_as_the_repair(env):
+    damage(env.data / "a.txt")
+    damage(env.source / "a.txt")
+    code, out = env.verify()
+    assert code == 1
+    assert "Your original does not match either" in out
+    assert "--force-file" not in out
+    assert env.backup("--force-file", "a.txt") == 2
+
+
+def test_silently_damaged_original_is_reported(env):
+    damage(env.source / "a.txt")
+    code, out = env.verify()
+    assert code == 1 and "OUTDATED: a.txt: source_changed_silently" in out
+    assert env.status("a.txt") == ["VERIFIED", "OUTDATED"]
+
+
+def test_edited_original(env):
+    (env.source / "a.txt").write_bytes(b"edited")
+    assert env.verify()[0] == 0  # the backup itself is intact
+    damage(env.data / "a.txt")
+    code, out = env.verify()
+    assert code == 1 and "edited after this backup" in out and "--force-file" not in out
+
+
+def test_lost_original_points_to_an_earlier_version(env):
+    (env.source / "a.txt").write_bytes(b"new")
+    env.backup()
+    damage(env.root / "data/v000002/a.txt")
+    shutil.rmtree(env.source)
+    code, out = env.verify()
+    assert code == 1
+    assert "source not available" in out
+    assert "An earlier version is stored at backups/ds/data/v000001/a.txt" in out
+
+
+def test_last_intact_time_comes_from_earlier_checks(env):
+    damage(env.data / "a.txt")
+    assert "no earlier check found it intact" in env.verify()[1]
+    damage(env.data / "a.txt")
+    env.verify()
+    started = json.loads(sorted((env.work / "state/audits/ds").glob("*"))[-1].read_text())["started"]
+    (env.work / "state/audits/ds/99999999-broken.json").write_text("{")
+    damage(env.data / "a.txt")
+    assert f"last intact: {started}" in env.verify()[1]
+
+
+# ------------------------------------------------------------------ could not check
+
+
+def test_disconnected_store_marks_no_file(env):
+    env.store.rename(env.store.with_name("away"))
+    code, out = env.verify()
+    assert code == 2 and "UNREACHABLE" in out
+    assert "MISSING" not in out and "CORRUPTED" not in out
+
+
+def test_another_store_at_the_same_path(env):
+    env.store.rename(env.store.with_name("away"))
+    LocalDirStore(env.store).initialize()
+    code, out = env.verify()
+    assert code == 2 and "UNREACHABLE" in out
+
+
+def test_store_disconnected_during_the_check(env, monkeypatch):
+    damage(env.data / "a.txt")
+    real = LocalDirStore.get_range
+
+    def get_range(self, key, offset, length):
+        if key.endswith("big.bin"):
+            raise StoreUnreachable("unplugged")
+        return real(self, key, offset, length)
+
+    monkeypatch.setattr(LocalDirStore, "get_range", get_range)
+    code, out = env.verify()
+    assert code == 1  # the damage found before that is still reported
+    assert "UNREACHABLE: backup records: unplugged; 2 of 3 files were not checked" in out
+    assert env.status("big.bin") == []
+
+
+def test_store_disconnected_while_reading_manifests(env, monkeypatch):
+    real = verify_module.check_trust
+
+    def unplug_first(*args):
+        env.store.rename(env.store.with_name("away"))
+        return real(*args)
+
+    monkeypatch.setattr(verify_module, "check_trust", unplug_first)
+    code, out = env.verify()
+    assert code == 2 and "UNREACHABLE" in out and "ROLLBACK" not in out
+
+
+def _fail_reads(monkeypatch, make_error, times: int = 99) -> list[int]:
+    calls: list[int] = []
+    real = LocalDirStore.get_range
+
+    def get_range(self, key, offset, length):
+        if key.endswith("a.txt") and len(calls) < times:
+            calls.append(1)
+            raise make_error()
+        return real(self, key, offset, length)
+
+    monkeypatch.setattr(LocalDirStore, "get_range", get_range)
+    return calls
+
+
+def _io_error(code: int) -> StoreError:
+    error = StoreError("store I/O error")
+    error.__cause__ = OSError(code, "failed")
+    return error
+
+
+@pytest.mark.parametrize(
+    "make_error, attempts, status, exit_code",
+    [
+        (lambda: StorePermissionDenied("denied"), 1, "PERMISSION_DENIED", 2),
+        (lambda: _io_error(errno.EIO), 3, "CORRUPTED", 1),
+        (lambda: _io_error(errno.ENOMEM), 3, "NOT_VERIFIED", 2),
+    ],
+)
+def test_read_errors(env, monkeypatch, make_error, attempts, status, exit_code):
+    calls = _fail_reads(monkeypatch, make_error)
+    assert env.verify()[0] == exit_code
+    assert env.status("a.txt") == [status]
+    assert len(calls) == attempts
+
+
+def test_short_interruption_is_retried(env, monkeypatch):
+    _fail_reads(monkeypatch, lambda: StoreUnreachable("blip"), times=2)
+    assert env.verify()[0] == 0
+
+
+def test_copy_changing_while_it_is_read(env, monkeypatch):
+    real = LocalDirStore.get_range
+
+    def get_range(self, key, offset, length):
+        data = real(self, key, offset, length)
+        if key.endswith("a.txt"):
+            with open(env.data / "a.txt", "ab") as fh:
+                fh.write(b"x")
+        return data
+
+    monkeypatch.setattr(LocalDirStore, "get_range", get_range)
+    assert env.verify()[0] == 2
+    assert env.status("a.txt") == ["UNSTABLE_FILE"]
+
+
+# ------------------------------------------------------------------ trust
+
+
+def test_tampered_store_manifest_uses_the_local_copy(env):
+    path = env.root / "manifests/v000001.json"
+    original = path.read_bytes()
+    path.write_bytes(original.replace(b'"size":3', b'"size":4', 1))
+    damage(env.data / "a.txt")
+    tampered = path.read_bytes()
+    assert tampered != original
+    code, out = env.verify()
+    assert code == 3 and "MANIFEST_INVALID" in out
+    assert env.status("a.txt") == ["CORRUPTED"]  # files are still checked
+    assert path.read_bytes() == tampered  # never signed again
+
+
+def test_tampered_local_manifest_uses_the_store_copy(env):
+    path = env.work / "state/manifests/ds/v000001.json"
+    path.write_bytes(path.read_bytes().replace(b'"size":3', b'"size":4', 1))
+    assert env.verify()[0] == 3
+    assert env.status("a.txt") == ["VERIFIED"]
+
+
+def test_store_rolled_back_to_an_older_backup(env):
+    manifests = env.root / "manifests"
+    old = {p.name: p.read_bytes() for p in manifests.glob("*.json")}
+    env.backup()
+    (manifests / "v000002.json").unlink()
+    (manifests / "latest.json").write_bytes(old["latest.json"])
+    code, out = env.verify()
+    assert code == 3 and "MANIFEST_ROLLBACK" in out
+
+
+def test_no_good_manifest_stops_the_check(env):
+    for folder in (env.root / "manifests", env.work / "state/manifests/ds"):
+        (folder / "v000001.json").write_text("{}")
+    assert env.verify()[0] == 3
+    assert [f["file"] for f in env.findings()] == [None]
+
+
+def test_backup_interrupted_after_publishing_is_checked_and_not_changed(env, monkeypatch):
+    (env.source / "a.txt").write_bytes(b"new")
+    real = ManifestStore.publish
+
+    def publish(self, *args, **kwargs):
+        if "state" in self.manifest_dir.parts:
+            raise KeyboardInterrupt
+        real(self, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(ManifestStore, "publish", publish)
+        with pytest.raises(KeyboardInterrupt):
+            env.backup()
+    before = snapshot(env.store)
+    code, out = env.verify()
+    assert code == 0 and "version 2" in out
+    assert snapshot(env.store) == before
+
+
+# ------------------------------------------------------------------ command
+
+
+def test_unknown_dataset_and_unbuilt_levels(env, capsys):
+    assert main(["verify", "other", "--level", "L3"]) == 2
+    assert "run backup first" in capsys.readouterr().err
+    assert main(["verify", "../ds", "--level", "L3"]) == 2
+    for level in ("L1", "L2"):
+        assert main(["verify", "ds", "--level", level]) == 2
+        assert "not implemented yet" in capsys.readouterr().err
+
+
+def test_moved_store_is_found_after_the_next_backup(env):
+    moved = env.store.with_name("moved")
+    env.store.rename(moved)
+    assert main(["backup", str(env.source), str(moved), "--dataset", "ds"]) == 0
+    assert env.verify()[0] == 0
+
+
+def test_audit_records_contain_no_key(env):
+    env.verify()
+    text = "".join(p.read_text() for p in (env.work / "state").rglob("*.json"))
+    assert KEY_B64 not in text
+
+
+def test_file_names_the_console_cannot_show(env):
+    name = "caf\u00e9 \u65e5\u672c.txt"
+    (env.source / name).write_bytes(b"x")
+    env.backup()
+    damage(env.root / "data/v000002" / name)
+    code, out = env.verify()
+    assert code == 1 and out.isascii()

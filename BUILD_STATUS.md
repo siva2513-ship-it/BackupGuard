@@ -12,6 +12,7 @@ Snapshot of what is implemented as of this commit.
 | Hours 5–6: Manifest, HMAC signing, pointer | Done | `backupguard/manifest.py` |
 | Hours 7–8: Backup command | Done (local store) | `backupguard/backup.py` |
 | Hour 9: `S3Store` | Partial: store done, `backup` not connected to it | `backupguard/storage_s3.py` |
+| Hour 11: L3 deep verify | Partial: L3 done on a local store, restore not built | `backupguard/verify.py` |
 
 ### `backupguard/storage.py`
 - Abstract `Store` interface (put, head, list, get, get_range, info)
@@ -85,6 +86,14 @@ Snapshot of what is implemented as of this commit.
 - The signing key comes from the environment or `.env` (`config.py`)
 - Run it from the same folder each time: `state/` and `.env` are looked up there
 
+### `backupguard/verify.py` (FR-07)
+- `python -m backupguard verify DATASET --level L3` reads every stored file and names damaged chunks and byte ranges
+- Uses the local manifest copy if the store's copy is damaged or rolled back, and reports it
+- Re-hashes the source, so a silently damaged original is reported and never suggested as the repair
+- Never deletes or repairs: for a healthy original it prints the `backup --force-file` command that stores a fresh copy
+- Unplugged store is `UNREACHABLE`, with no file marked damaged; each run is logged in `state/audits/`
+- Measured on 2026-12-30 with 20 generated files, seed 42: 200 of 200 silent bit flips found in the right chunk (size and time check: 0 of 200), 0 false alarms in 400 healthy checks
+
 ### `backupguard/status.py`
 - Shared status model (SRS.md section 2.6): `VERIFIED`, `METADATA_OK`, `SAMPLE_PASSED`, `CORRUPTED`, `MISSING`, `STALE`, `UNPROTECTED`, `OUTDATED`, `UNREACHABLE`, etc.
 - `Finding` dataclass with status helpers (`is_healthy`, `is_damaged`, `is_could_not_check`, etc.)
@@ -100,7 +109,8 @@ Snapshot of what is implemented as of this commit.
 | `tests/test_storage.py` | 67 | Passing |
 | `tests/test_backup.py` | 71 | Passing |
 | `tests/test_storage_s3.py` | 44 | Passing (`moto`) |
-| **Total** | **403** | **All passing** |
+| `tests/test_verify.py` | 33 | Passing |
+| **Total** | **436** | **All passing** |
 
 ### Hashing test coverage (FR-02 acceptance checklist)
 
@@ -191,7 +201,7 @@ FastCDC on seeded random data (`python benchmark_chunking.py --seed 42`), one fi
 - Warning when the store is on the same drive as the source
 - Backing up to S3 (hour 9): `backup` does not use `S3Store` yet, and manifests are only written to local folders. The full real-S3 smoke test (backup, L1, L2, L3, restore) is still to do
 - L1 classifier (hour 10)
-- L3 deep verify, restore test, cold restore (hour 11)
+- Restore test and cold restore (hour 11)
 - L2 rotating audit and escalation (hour 12)
 - Fault injection, ablation, density, stress (hours 13–18)
 - Metrics report, one-command benchmark (hour 19)
@@ -204,4 +214,4 @@ FastCDC on seeded random data (`python benchmark_chunking.py --seed 42`), one fi
 
 ## Next step
 
-Hour 11: L3 deep verify and restore on a local store, then fault injection and the timestamp baseline.
+Hour 11: restore and cold restore on a local store, then fault injection and the timestamp baseline.

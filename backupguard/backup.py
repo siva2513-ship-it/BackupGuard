@@ -95,11 +95,11 @@ def run_backup(args: argparse.Namespace) -> int:
         return _backup(args)
     except (BackupError, ConfigError, ManifestError, StoreError, OSError) as exc:
         status = getattr(exc, "status", NOT_VERIFIED)
-        _report(status, str(exc))
+        report(status, str(exc))
         return 3 if status in TRUST_FAILURE else 2
 
 
-def _report(status: str, message: str) -> None:
+def report(status: str, message: str) -> None:
     # File names may contain characters the console cannot show.
     text = f"backupguard: {status}: {message}"
     print(text.encode("ascii", "backslashreplace").decode(), file=sys.stderr)
@@ -143,7 +143,7 @@ def _backup_dataset(
     state = ManifestStore(state_path / "manifests" / dataset_id, keystore, dataset_id)
     published = ManifestStore(store_path / base / "manifests", keystore, dataset_id)
     record_path = state_path / "datasets" / f"{dataset_id}.json"
-    record = _read_record(record_path)
+    record = read_record(record_path)
     if record and os.path.normcase(record["source"]) != os.path.normcase(source):
         raise BackupError(
             f"dataset {dataset_id!r} belongs to {record['source']}. Choose another name with "
@@ -178,7 +178,7 @@ def _backup_dataset(
         print(f"backupguard: skipped link: {link!a}")
     for folder in scan.unreadable:
         problems += 1
-        _report(PERMISSION_DENIED, f"{folder}: folder cannot be read; earlier backups are kept")
+        report(PERMISSION_DENIED, f"{folder}: folder cannot be read; earlier backups are kept")
         for rel_path in entries:
             if rel_path.startswith(f"{folder}/"):
                 keep_entry(rel_path)
@@ -231,11 +231,11 @@ def _backup_dataset(
             problems += 1
             keep_entry(rel_path)
             kept = "the earlier backup is kept" if entry is not None else "NOT backed up"
-            _report(problem.status, f"{rel_path}: {problem}; {kept}")
+            report(problem.status, f"{rel_path}: {problem}; {kept}")
 
     for rel_path in entries:
         if rel_path not in fingerprints:
-            _report(SOURCE_DELETED, f"{rel_path}: not in the source now; earlier versions are kept")
+            report(SOURCE_DELETED, f"{rel_path}: not in the source now; earlier versions are kept")
 
     manifest = build_manifest(
         dataset_id=dataset_id,
@@ -248,8 +248,10 @@ def _backup_dataset(
     )
     published.publish(manifest, key_id, approved=True)
     state.publish(manifest, key_id, approved=True)
-    if not record:
-        atomic_write_json(record_path, {"source": str(source), "store_id": info.store_id})
+    # The drive letter of a store can change, so its path is kept up to date.
+    current = {"source": str(source), "store": str(store_path), "store_id": info.store_id}
+    if record != current:
+        atomic_write_json(record_path, current)
 
     print(
         f"backupguard: backed up {len(fingerprints)} files ({copied} copied, "
@@ -265,14 +267,18 @@ def _backup_dataset(
 # ---------------------------------------------------------------------------
 
 
-def _read_record(path: Path) -> dict[str, str] | None:
+def read_record(path: Path) -> dict[str, str] | None:
     """Return the source and store this dataset was first backed up with."""
     try:
         record = json.loads(long_path(path).read_text(encoding="utf-8"))
-        return {name: str(record[name]) for name in ("source", "store_id")}
+        return {
+            "source": str(record["source"]),
+            "store": str(record.get("store", "")),  # absent in the first records written
+            "store_id": str(record["store_id"]),
+        }
     except FileNotFoundError:
         return None
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise BackupError(f"the dataset record is damaged: {path}") from exc
 
 
@@ -283,27 +289,7 @@ def _verified_chain(published: ManifestStore, state: ManifestStore, key_id: str)
     interruption. It was only signed once all its files were confirmed, so it
     is accepted and copied to ``state/``.
     """
-    chain = published.read_chain()
-    known = state.read_chain()
-    if [manifest_hash(m) for m in known] != [manifest_hash(m) for m in chain[: len(known)]]:
-        raise ManifestRollback(
-            "the store's manifests are older than, or differ from, the record in "
-            f"{state.manifest_dir}"
-        )
-    for target in (published, state):
-        approved = target.latest_approved_version()
-        if approved is None:
-            continue  # nothing published, or interrupted before the first pointer
-        if approved not in [m.manifest_version for m in chain]:
-            raise ManifestRollback(f"manifest v{approved} is missing from {target.manifest_dir}")
-        target.read_latest_manifest()  # the pointer must match its manifest
-
-    # state/ is only written after the store's pointer, so that pointer can
-    # never be older than state/ unless an old one was put back.
-    pointed = published.latest_approved_version()
-    if known and (pointed is None or pointed < known[-1].manifest_version):
-        raise ManifestRollback("the store's latest.json is missing or older than the local record")
-
+    chain, known, pointed = check_trust(published, state)
     if chain and not known:
         print("backupguard: no local record of this dataset; trusting the store's manifests")
     if chain and pointed != chain[-1].manifest_version:
@@ -311,6 +297,42 @@ def _verified_chain(published: ManifestStore, state: ManifestStore, key_id: str)
     for m in chain[len(known) :]:
         state.publish(m, key_id, approved=True)
     return chain
+
+
+def check_trust(
+    published: ManifestStore, state: ManifestStore
+) -> tuple[list[Manifest], list[Manifest], int | None]:
+    """Compare the store's manifests with ``state/`` without writing anything.
+
+    Returns the store's manifests, the local ones, and the version the store's
+    pointer names. Raises :class:`ManifestError` if they cannot be trusted.
+    """
+    chain = published.read_chain()
+    known = state.read_chain()
+    if [manifest_hash(m) for m in known] != [manifest_hash(m) for m in chain[: len(known)]]:
+        raise ManifestRollback(
+            "the store's manifests are older than, or differ from, the record in "
+            f"{state.manifest_dir}"
+        )
+    check_pointer(published, chain)
+    check_pointer(state, chain)
+
+    # state/ is only written after the store's pointer, so that pointer can
+    # never be older than state/ unless an old one was put back.
+    pointed = published.latest_approved_version()
+    if known and (pointed is None or pointed < known[-1].manifest_version):
+        raise ManifestRollback("the store's latest.json is missing or older than the local record")
+    return chain, known, pointed
+
+
+def check_pointer(target: ManifestStore, chain: list[Manifest]) -> None:
+    """Raise if the pointer names a missing or different manifest."""
+    approved = target.latest_approved_version()
+    if approved is None:
+        return  # nothing published, or interrupted before the first pointer
+    if approved not in [m.manifest_version for m in chain]:
+        raise ManifestRollback(f"manifest v{approved} is missing from {target.manifest_dir}")
+    target.read_latest_manifest()
 
 
 def _next_version(chain: list[Manifest], objects: dict[str, StoreObject], data: str) -> int:
