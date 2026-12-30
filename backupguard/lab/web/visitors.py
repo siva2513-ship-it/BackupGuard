@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 
+from ..edge_cases import Suite
 from ..experiment import Experiment, InvalidAction, State
 from ..sandbox import LabError
 from .settings import Settings
@@ -23,6 +24,8 @@ class ServerBusy(LabError):
 class Visitor:
     def __init__(self, settings: Settings, slots: threading.Semaphore) -> None:
         self.experiment = Experiment(settings.root)
+        self.suite = Suite(settings.root)  # the edge cases, each in its own sandbox
+        self.suite_running = False
         self.token = secrets.token_urlsafe(32)  # sent back with every change
         self.message: str | None = None  # why the last action did not work
         self.last_seen = time.monotonic()
@@ -49,11 +52,40 @@ class Visitor:
             if self.closed or action not in self.allowed():
                 state = self.experiment.state.value
                 raise InvalidAction(f"cannot {action} while the experiment is {state}")
-            if not self._slots.acquire(blocking=False):
-                raise ServerBusy("the server is busy with another experiment; try again soon")
-            self.message = None
-            self._thread = threading.Thread(target=self._run, args=(call,), daemon=True)
-            self._thread.start()
+            self._launch(call)
+
+    def start_suite(self, numbers: list[int]) -> None:
+        """Run edge cases in the background. A visitor runs one thing at a time."""
+        with self.lock:
+            if self.closed or self.busy:
+                raise InvalidAction("wait until the running operation has ended, or cancel it")
+
+            def run() -> None:
+                try:
+                    self.suite.run()
+                finally:
+                    self.suite_running = False
+
+            def prepare() -> None:
+                self.suite.prepare(numbers)
+                self.suite_running = True
+
+            self._launch(run, prepare)
+
+    def _launch(
+        self, call: Callable[[], object], prepare: Callable[[], None] | None = None
+    ) -> None:
+        if not self._slots.acquire(blocking=False):
+            raise ServerBusy("the server is busy with another experiment; try again soon")
+        try:
+            if prepare:  # only now, when it is certain to run
+                prepare()
+        except BaseException:
+            self._slots.release()
+            raise
+        self.message = None
+        self._thread = threading.Thread(target=self._run, args=(call,), daemon=True)
+        self._thread.start()
 
     def _run(self, call: Callable[[], object]) -> None:
         timer = threading.Timer(self._limit, self._too_long)
@@ -71,6 +103,7 @@ class Visitor:
             self._slots.release()
 
     def _too_long(self) -> None:
+        self.suite.cancel()
         if self.experiment.cancel():
             self.experiment.log("WARNING", f"stopped: longer than {self._limit // 60} minutes")
 
@@ -85,6 +118,7 @@ class Visitor:
         """Stop whatever is running and delete the experiment."""
         self.closed = True
         self.experiment.cancel()
+        self.suite.cancel()
         if self._thread:
             self._thread.join(timeout=30)
         try:

@@ -35,12 +35,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ..dataset_generator import DEFAULT_SEED, MIB, SINGLE_SIZES, DatasetSpec
+from ..edge_cases import CASES, find
 from ..experiment import InvalidAction
 from ..fault_injector import MAX_QUANTITY, SILENT, SIMULATED, VISIBLE, FaultSpec
 from ..sandbox import LabError, delete_abandoned
 from .chunks import chunk, chunk_map
 from .settings import Settings
-from .views import compare, file_name, hide_path, snapshot
+from .views import compare, edge_cases, file_name, hide_path, snapshot
 from .visitors import ServerBusy, Visitor, Visitors
 
 HERE = Path(__file__).parent
@@ -57,7 +58,6 @@ TABS = {
     "/benchmarks": "Benchmark Results",
 }
 PLANNED = {
-    "/edge-cases": ("Sprint 7", "30 test cards, each run against the real verifier."),
     "/stress": ("Sprint 8", "Large files, thousands of files and 10,000 chunks."),
     "/benchmarks": ("Sprint 8", "Repeated trials comparing L3 with timestamp checks."),
 }
@@ -87,6 +87,10 @@ class InjectBody(_Body):
     quantity: int = 1
     seed: int = DEFAULT_SEED
     file_number: int | None = None
+
+
+class CaseBody(_Body):
+    number: int | None = None  # None: every case
 
 
 class LoginBody(_Body):
@@ -202,6 +206,8 @@ def create_app(settings: Settings) -> FastAPI:
         if path in PLANNED:
             context["sprint"], context["plan"] = PLANNED[path]
             response = templates.TemplateResponse(request, "planned.html", context)
+        elif path == "/edge-cases":
+            response = templates.TemplateResponse(request, "edge_cases.html", context)
         else:
             largest = min(settings.max_file_mib, settings.max_total_mib)
             context.update(
@@ -323,7 +329,30 @@ def create_app(settings: Settings) -> FastAPI:
         visitor.reset()
         return {"ok": True}
 
+    @app.post("/api/edge-cases/run", status_code=202)
+    def run_edge_cases(body: CaseBody, visitor: Editor) -> dict[str, bool]:
+        every = [case.number for case in CASES if case.implemented]
+        visitor.start_suite(every if body.number is None else [body.number])
+        return {"ok": True}
+
+    @app.post("/api/edge-cases/cancel")
+    def cancel_edge_cases(visitor: Editor) -> dict[str, bool]:
+        return {"ok": visitor.suite.cancel()}
+
     # Results
+
+    @app.get("/api/edge-cases")
+    def all_edge_cases(visitor: Reader) -> dict[str, Any]:
+        return edge_cases(visitor)
+
+    @app.get("/api/edge-cases/{number}/evidence")
+    def evidence(visitor: Reader, number: int, download: bool = False) -> Response:
+        case, result = find(number), visitor.suite.result(number)
+        if result is None:
+            raise InvalidAction(f"{case.id} has no result yet")
+        name = f"{case.id}-evidence.json"
+        headers = {"content-disposition": f'attachment; filename="{name}"'} if download else {}
+        return Response(json.dumps(result.evidence, indent=2), 200, headers, "application/json")
 
     @app.get("/api/state")
     def state(visitor: Reader) -> dict[str, Any]:

@@ -427,7 +427,7 @@ def test_pages(client):
     page = client.get("/").text
     for fault in FAULTS:
         assert f'value="{fault}"' in page
-    for path in ("/edge-cases", "/stress", "/benchmarks"):
+    for path in ("/stress", "/benchmarks"):
         assert "NOT IMPLEMENTED" in client.get(path).text
 
 
@@ -628,3 +628,79 @@ def test_progress_is_sent_while_a_step_runs(client):
     assert any(0 < n < 600 * MIB for n in done)
     assert check[-1]["peak_memory"] > MIB
     assert set(state["usage"]) == {"generate", "backup", "clean_control", "verify"}
+
+
+# Edge cases
+
+
+def _cases(client):
+    return client.get("/api/edge-cases").json()
+
+
+def _wait_for_cases(client):
+    deadline = time.monotonic() + 60
+    while _cases(client)["busy"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    return {c["number"]: c for c in _cases(client)["cases"]}
+
+
+def test_edge_case_page_and_one_case(client):
+    page = client.get("/edge-cases").text
+    assert "Run all tests" in page and "NOT IMPLEMENTED" not in page.split("<main")[0]
+    before = {c["number"]: c for c in _cases(client)["cases"]}
+    assert len(before) == 30
+    assert [before[n]["state"] for n in (1, 28, 29, 30)] == ["NOT RUN"] * 2 + ["NOT IMPLEMENTED"] * 2
+    assert client.get("/api/edge-cases/6/evidence").status_code == 409
+
+    assert client.post("/api/edge-cases/run", {"number": 6}).status_code == 202
+    # One thing at a time for each visitor, on both pages.
+    assert client.post("/api/edge-cases/run", {"number": 7}).status_code == 409
+    assert client.post("/api/generate", {"kind": "single", "size": 1}).status_code == 409
+    assert client.state()["edge_cases_running"] is True and client.state()["allowed"] == []
+
+    after = _wait_for_cases(client)
+    assert (after[6]["state"], after[6]["actual"]) == ("PASSED", ["CORRUPTED"])
+    assert all(after[n]["state"] == before[n]["state"] for n in after if n != 6)
+    shown = client.get("/api/edge-cases/6/evidence")
+    assert shown.json()["damage"]["fault"] == "bit_flip" and "content-disposition" not in shown.headers
+    saved = client.get("/api/edge-cases/6/evidence?download=true")
+    assert "EC-06-evidence.json" in saved.headers["content-disposition"]
+    assert client.do("generate", {"kind": "single", "size": 1})["state"] == "DATASET_READY"
+
+
+def test_all_edge_cases_can_be_cancelled(client):
+    assert client.post("/api/edge-cases/run", {}).status_code == 202
+    states = [c["state"] for c in _cases(client)["cases"]]
+    assert states.count("WAITING") >= 26 and states.count("NOT IMPLEMENTED") == 2
+    assert client.post("/api/edge-cases/cancel").json() == {"ok": True}
+    states = [c["state"] for c in _wait_for_cases(client).values()]
+    assert "WAITING" not in states and states.count("NOT RUN") >= 26
+    assert client.post("/api/edge-cases/cancel").json() == {"ok": False}
+
+
+@pytest.mark.parametrize("number, code", [(0, 400), (31, 400), (29, 400), ("6", 422), (True, 422)])
+def test_bad_edge_cases_are_refused(client, number, code):
+    for _ in range(3):  # a refusal must not use up a place on the server
+        assert client.post("/api/edge-cases/run", {"number": number}).status_code == code
+    assert client.post("/api/edge-cases/run", {"number": 1}).status_code == 202
+    assert _wait_for_cases(client)[1]["state"] == "PASSED"
+    assert client.post("/api/edge-cases/run", {"number": number}).status_code == code
+    assert _cases(client)["running"] is False
+
+
+def test_edge_cases_need_the_token_and_a_free_place(serve):
+    url, _ = serve(max_running=1)
+    first, second = Client(url).open(), Client(url).open()
+    token, first.token = first.token, None
+    for path in ("run", "cancel"):
+        assert first.post(f"/api/edge-cases/{path}", {}).status_code == 403
+    first.token = token
+    assert first.post("/api/edge-cases/run", {}).status_code == 202
+    assert second.post("/api/edge-cases/run", {"number": 1}).status_code == 503
+    assert {c["state"] for c in _cases(second)["cases"]} == {"NOT RUN", "NOT IMPLEMENTED"}
+    assert second.state()["edge_cases_running"] is False
+    first.post("/api/edge-cases/cancel")
+    _wait_for_cases(first)
+    assert second.post("/api/edge-cases/run", {"number": 1}).status_code == 202
+    assert _wait_for_cases(second)[1]["state"] == "PASSED"

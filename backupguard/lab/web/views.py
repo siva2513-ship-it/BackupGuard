@@ -16,6 +16,7 @@ from typing import Any
 from ...hashing import sha256_file
 from ...status import VERIFIED
 from ..baseline import COULD_NOT_CHECK, PROBLEM
+from ..edge_cases import CASES
 from ..experiment import Experiment, InvalidAction, State
 from ..fault_injector import NotPossible
 from ..sandbox import SandboxError
@@ -37,6 +38,7 @@ def snapshot(visitor: Visitor) -> dict[str, Any]:
         "state": state.value,
         "allowed": allowed,
         "message": hide_path(exp, visitor.message) if visitor.message else None,
+        "edge_cases_running": visitor.suite_running,
         "experiment_id": box.experiment_id if box else None,
         "dataset": exp.dataset,
         "backup": {k: v for k, v in summary.items() if k != "sha256"} if summary else None,
@@ -55,6 +57,28 @@ def _state_and_allowed(visitor: Visitor) -> tuple[State, list[str]]:
         allowed = visitor.allowed()
         if visitor.experiment.state == state:
             return state, allowed
+
+
+def edge_cases(visitor: Visitor) -> dict[str, Any]:
+    """Every edge case with the result of its last run, if there is one."""
+    suite, shown = visitor.suite, []
+    running = visitor.suite_running  # first: when it is False, the results are final
+    for case in CASES:
+        state, result = suite.state(case), suite.result(case.number)
+        shown.append({
+            "number": case.number,
+            "id": case.id,
+            "group": case.group,
+            "title": case.title,
+            "description": case.description,
+            "simulated": case.simulated,
+            "expected": case.expected,
+            "state": state,
+            "actual": result.actual if result else None,
+            "seconds": result.seconds if result else None,
+            "l3_seconds": result.l3_seconds if result else None,
+        })
+    return {"running": running, "busy": visitor.busy, "cases": shown}
 
 
 def file_name(exp: Experiment, number: int | None) -> str | None:

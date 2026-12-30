@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block main %}
+<section class="lab-card">
+  <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+    <h1 class="h5 mb-0 me-auto">30 edge cases</h1>
+    <button class="btn btn-sm btn-outline-warning" id="cancel" type="button" disabled>Cancel</button>
+    <button class="btn btn-sm btn-success" id="run-all" type="button" disabled>Run all tests</button>
+  </div>
+  <p class="lab-note">Each test makes its own files and backup, damages them, and runs the real L3 check.
+    It passes only if L3 reports exactly the expected status and no false alarm. Everything is deleted afterwards.</p>
+  <div class="progress" role="progressbar" aria-label="Tests finished" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+    <div class="progress-bar" id="cases-bar"></div>
+  </div>
+  <p class="mono mt-2 mb-0" id="summary" role="status">Loading</p>
+  <p class="lab-problem mt-2 mb-0" id="problem" role="alert" hidden></p>
+</section>
+<div class="case-groups" id="groups"></div>
+
+<dialog class="lab-dialog" id="evidence" aria-labelledby="evidence-title">
+  <div class="d-flex align-items-start gap-2 mb-2">
+    <h2 class="h6 mb-0 me-auto" id="evidence-title"></h2>
+    <a class="btn btn-sm btn-outline-secondary" id="evidence-file" download>Download</a>
+    <button class="btn btn-sm btn-outline-light" id="evidence-close" type="button">Close</button>
+  </div>
+  <div class="row g-3">
+    <div class="col-md-6"><h3 class="h6">What was really done</h3><dl class="lab-facts" id="evidence-truth"></dl></div>
+    <div class="col-md-6"><h3 class="h6">What L3 reported</h3><dl class="lab-facts" id="evidence-l3"></dl></div>
+  </div>
+  <h3 class="h6 mt-3">Log of this test</h3>
+  <div class="lab-log mono" id="evidence-log" tabindex="0"></div>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script src="/static/session.js" defer></script>
+<script src="/static/edge_cases.js" defer></script>
+{% endblock %}

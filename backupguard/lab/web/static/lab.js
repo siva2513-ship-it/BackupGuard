@@ -13,6 +13,7 @@ const STATE_STYLE = {
 let current = null;
 let compared = "";
 let filesShown = "";
+let otherRunning = false;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -97,6 +98,9 @@ function show(state) {
   $("experiment-id").textContent = state.experiment_id ? `experiment ${state.experiment_id}` : "";
   for (const name of ACTIONS) $(name).disabled = !state.allowed.includes(name);
   if (state.message) problem(state.message);
+  if (state.edge_cases_running) problem("Edge cases are running; the controls work again when they have ended.");
+  else if (otherRunning) problem("");
+  otherRunning = state.edge_cases_running;
 
   const files = JSON.stringify(state.files);
   if (files !== filesShown) {
