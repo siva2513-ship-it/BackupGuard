@@ -18,7 +18,7 @@ from ...manifest import Manifest, ManifestEntry
 from ...status import CONTENT_MISMATCH, CORRUPTED, VERIFIED
 from ..experiment import Experiment, InvalidAction, State
 from ..fault_injector import NotPossible
-from ..sandbox import SandboxError
+from ..sandbox import LabError
 from ..scoring import damaged_chunks
 from .visitors import Visitor
 
@@ -38,11 +38,11 @@ class _Seen:
         return self.finished or name in self.findings
 
 
-def chunk_map(visitor: Visitor) -> dict[str, Any]:
+def chunk_map(visitor: Visitor, replica: str | None = None) -> dict[str, Any]:
     """Return the state of every chunk, as ``[state, how many]`` runs."""
-    exp, manifest = _ready(visitor)
+    exp, manifest, replica = _ready(visitor, replica)
     names, starts = _layout(manifest)
-    seen = _seen(exp)
+    seen = _seen(exp, replica)
     states: list[str] = []
     for name in names:
         states += _states(seen, name, manifest.files[name])
@@ -51,14 +51,29 @@ def chunk_map(visitor: Visitor) -> dict[str, Any]:
         "files": len(names),
         "runs": [[state, sum(1 for _ in run)] for state, run in groupby(states)],
         # What the Lab damaged. L3 is not told; the page draws it separately.
-        "injected": _injected(exp, manifest, names, starts),
+        "injected": _injected(exp, manifest, names, starts, replica),
+        "replica": replica,
     }
 
 
-def chunk(visitor: Visitor, number: int) -> dict[str, Any]:
+def chunk_sizes(visitor: Visitor, replica: str | None = None) -> dict[str, Any]:
+    """Return the files and the length of every chunk, which do not change."""
+    _, manifest, replica = _ready(visitor, replica)
+    names, starts = _layout(manifest)
+    return {
+        "replica": replica,
+        "files": [
+            {"file": name, "first": first, "size": manifest.files[name].size}
+            for name, first in zip(names, starts)
+        ],
+        "lengths": [c["length"] for name in names for c in manifest.files[name].chunks],
+    }
+
+
+def chunk(visitor: Visitor, number: int, replica: str | None = None) -> dict[str, Any]:
     """Describe one chunk. Its present hash is calculated only after L3 has judged it."""
     with visitor.lock:
-        exp, manifest = _ready(visitor)
+        exp, manifest, replica = _ready(visitor, replica)
         names, starts = _layout(manifest)
         if not 0 <= number < starts[-1]:
             raise NotPossible("no such chunk in this backup")
@@ -67,7 +82,7 @@ def chunk(visitor: Visitor, number: int) -> dict[str, Any]:
         entry = manifest.files[name]
         index = number - starts[position]
         recorded = entry.chunks[index]
-        seen = _seen(exp)
+        seen = _seen(exp, replica)
         known = seen.knows(name)
         return {
             "number": number,
@@ -78,20 +93,26 @@ def chunk(visitor: Visitor, number: int) -> dict[str, Any]:
             "last_byte": recorded["offset"] + recorded["length"] - 1,
             "length": recorded["length"],
             "expected_sha256": recorded["sha256"],
-            "actual_sha256": _hash_now(exp, entry, recorded) if known else None,
+            "actual_sha256": _hash_now(exp, name, recorded, replica) if known else None,
             "state": _states(seen, name, entry)[index],
             "file_status": _status(seen, name) if known else None,
-            "injected": number in _injected(exp, manifest, names, starts),
+            "injected": number in _injected(exp, manifest, names, starts, replica),
+            "replica": replica,
         }
 
 
-def _ready(visitor: Visitor) -> tuple[Experiment, Manifest]:
+def _ready(visitor: Visitor, replica: str | None) -> tuple[Experiment, Manifest, str]:
+    """Return the experiment and one replica: the damaged one unless it is named."""
     exp = visitor.experiment
-    manifest = exp.manifest
+    kinds = [t.kind for t in exp.targets]
+    if replica is None:
+        damaged = (exp.fault or {}).get("replica")
+        replica = damaged or (kinds[0] if kinds else None)
+    manifest = exp.manifests.get(replica)
     # During a backup the manifest may be replaced; during a check it stays.
     if manifest is None or exp.state in (State.BACKING_UP, State.INJECTING):
         raise InvalidAction("there is no backup to show now")
-    return exp, manifest
+    return exp, manifest, replica
 
 
 def _layout(manifest: Manifest) -> tuple[list[str], list[int]]:
@@ -104,14 +125,15 @@ def _layout(manifest: Manifest) -> tuple[list[str], list[int]]:
     return names, list(accumulate(counts, initial=0))
 
 
-def _seen(exp: Experiment) -> _Seen:
-    state, progress, result = exp.state, exp.progress, exp.result
+def _seen(exp: Experiment, replica: str) -> _Seen:
+    state, progress, result = exp.state, exp.checks.get(replica), exp.result
     if state == State.COMPLETED and result is not None:
         # Only findings about a stored copy have a key.
-        found = {f["file"]: f for f in result["l3"]["findings"] if f.get("key") and f["file"]}
+        (checked,) = (r for r in result["replicas"] if r["kind"] == replica)
+        found = {f["file"]: f for f in checked["l3"]["findings"] if f.get("key") and f["file"]}
         return _Seen(found, finished=True)
     # The clean control is also an L3 check, but not the one shown here.
-    if progress is None or progress.step != "verify":
+    if progress is None:
         return _Seen()
     findings, offsets = progress.live()
     # If the check was stopped, nothing is being read any more.
@@ -145,21 +167,19 @@ def _status(seen: _Seen, name: str) -> str:
 
 
 def _injected(
-    exp: Experiment, manifest: Manifest, names: list[str], starts: list[int]
+    exp: Experiment, manifest: Manifest, names: list[str], starts: list[int], replica: str
 ) -> list[int]:
-    if exp.fault is None or exp.fault["file"] not in names:
+    if exp.fault is None or exp.fault["file"] not in names or exp.fault["replica"] != replica:
         return []
     first = starts[names.index(exp.fault["file"])]
     return [first + n for n in damaged_chunks(exp.fault, manifest) or []]
 
 
-def _hash_now(exp: Experiment, entry: Any, recorded: dict[str, Any]) -> str | None:
+def _hash_now(exp: Experiment, name: str, recorded: dict[str, Any], replica: str) -> str | None:
     """Hash the stored bytes of one chunk; None if they cannot all be read."""
     try:
-        path = exp.box.file("store", entry.replicas[0]["key"])
-        with open(path, "rb") as f:
-            f.seek(recorded["offset"])
-            data = f.read(recorded["length"])  # at most 4 MiB
-    except (SandboxError, OSError):
+        copy = exp.open(name, replica)
+        data = copy.read(recorded["offset"], recorded["length"])  # at most 4 MiB
+    except LabError:
         return None
     return hashlib.sha256(data).hexdigest() if len(data) == recorded["length"] else None

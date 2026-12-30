@@ -14,19 +14,25 @@ from pathlib import Path
 from typing import Any
 
 from ...hashing import sha256_file
+from ...manifest import ManifestEntry
 from ...status import VERIFIED
+from ...storage import StoreError, long_path
+from ..cloud import hide_identity
 from ..edge_cases import CASES
 from ..experiment import Experiment, InvalidAction, State
 from ..fault_injector import NotPossible
 from ..sandbox import LabError, SandboxError, require_space
 from ..scoring import baseline_outcome
 from ..stress import WORKLOADS
+from ..verification_adapter import LOCAL, Target
 from .settings import Settings
 from .visitors import Visitor
 
 MAX_FILES_LISTED = 200
 MAX_FINDINGS = 100
 MAX_CHANGES = 32
+
+HASH_ON_DEMAND = 512 * 1024**2  # larger files would make the page wait
 
 UNVERIFIED = "UNVERIFIED"  # shown until L3 has given its answer
 
@@ -111,7 +117,7 @@ def file_name(exp: Experiment, number: int | None) -> str | None:
     return files[number]
 
 
-def compare(visitor: Visitor, number: int | None) -> dict[str, Any]:
+def compare(visitor: Visitor, number: int | None, replica: str | None = None) -> dict[str, Any]:
     """Describe one file in the source, the manifest and the store."""
     with visitor.lock:
         exp = visitor.experiment
@@ -121,38 +127,81 @@ def compare(visitor: Visitor, number: int | None) -> dict[str, Any]:
         if path is None:
             damaged = exp.fault["file"] if exp.fault else None
             path = damaged if damaged in exp.manifest.files else sorted(exp.manifest.files)[0]
-        entry = exp.manifest.files[path]
+        target = exp.target(replica or (exp.fault or {}).get("replica"))
+        manifest = exp.manifests[target.kind]
+        entry = manifest.files[path]
         done = exp.state == State.COMPLETED and exp.result is not None
-        findings = [f for f in exp.result["l3"]["findings"] if f["file"] == path] if done else []
+        checked = _replica(exp, target.kind) if done else None
+        findings = [f for f in checked["l3"]["findings"] if f["file"] == path] if done else []
         # L3 gives the stored copy's key only in findings about that copy.
         about_copy = [f["status"] for f in findings if f.get("key")]
         about_source = [f["status"] for f in findings if not f.get("key")]
         return {
             "file": path,
-            "source": {**_describe(exp, "source", path, True), "l3": about_source},
+            "replica": target.kind,
+            "source": {**_describe_original(exp, path), "l3": about_source},
             "manifest": {
-                "version": exp.manifest.manifest_version,
+                "version": manifest.manifest_version,
                 "size": entry.size,
                 "modified": _time(entry.mtime_ns),
                 "sha256": entry.sha256,
                 "chunks": len(entry.chunks),
                 "algorithm": entry.chunking_algorithm,
-                "trust": exp.result["l3"]["manifest_trust"] if done else UNVERIFIED,
+                "trust": checked["l3"]["manifest_trust"] if done else UNVERIFIED,
             },
             "stored": {
                 # The hash would give the answer away before L3 has run.
-                **_describe(exp, "store", entry.replicas[0]["key"], done),
+                **(_describe_local(exp, entry.replicas[0]["key"], done) if target.kind == LOCAL
+                   else _describe_cloud(exp, target, entry, done)),
                 "l3": (about_copy or ["no result"]) if done else [UNVERIFIED],
             },
         }
 
 
-def _describe(exp: Experiment, folder: str, relative: str, with_hash: bool) -> dict[str, Any]:
+def _replica(exp: Experiment, kind: str) -> dict[str, Any]:
+    return next(r for r in exp.result["replicas"] if r["kind"] == kind)
+
+
+def _describe_original(exp: Experiment, name: str) -> dict[str, Any]:
+    size = exp.manifest.files[name].size
+    return _describe(long_path(exp.box.source) / name, size <= HASH_ON_DEMAND)
+
+
+def _describe_local(exp: Experiment, key: str, with_hash: bool) -> dict[str, Any]:
     try:
-        path: Path = exp.box.file(folder, relative)
+        path = exp.box.file("store", key)
+    except SandboxError:
+        return {"found": False}
+    return _describe(path, with_hash and os.stat(path).st_size <= HASH_ON_DEMAND)
+
+
+def _describe_cloud(
+    exp: Experiment, target: Target, entry: ManifestEntry, done: bool
+) -> dict[str, Any]:
+    """Describe the object as S3 does. Its content is not downloaded again for this."""
+    replica, fault = entry.replicas[0], (exp.fault or {}).get("cloud_fault") or {}
+    key = replica["key"]
+    if done and fault.get("key") == key:
+        key = fault.get("variant_key", key)
+    try:
+        found = exp.cloud.store().head(key)
+    except (StoreError, LabError):
+        return {"found": False}
+    if found is None:
+        return {"found": False}
+    return {
+        "found": True, "size": found.size, "sha256": None,
+        "modified": _time(int(found.last_modified.timestamp()) * 10**9),
+        "bucket": exp.cloud.config.bucket, "key": key,
+        "expected_version": replica["version_id"], "observed_version": found.version_id,
+    }
+
+
+def _describe(path: Path, with_hash: bool) -> dict[str, Any]:
+    try:
         st = os.stat(path)
         digest = sha256_file(path) if with_hash else None
-    except (SandboxError, OSError):
+    except OSError:
         return {"found": False}
     return {"found": True, "size": st.st_size, "modified": _time(st.st_mtime_ns), "sha256": digest}
 
@@ -162,6 +211,7 @@ def _fault(fault: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     shown = {**fault, "changes": fault.get("changes", [])[:MAX_CHANGES]}
     shown["ranges"] = fault.get("ranges", [])[:MAX_CHANGES]
+    shown.pop("cloud_fault", None)  # it can hold megabytes
     # Nanoseconds are too large for JavaScript numbers.
     for name in ("mtime_ns_before", "mtime_ns_after"):
         value = shown.pop(name, None)
@@ -170,17 +220,33 @@ def _fault(fault: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def hide_path(exp: Experiment, text: str) -> str:
-    return text.replace(str(exp.box.path), "<sandbox>") if exp.box else text
+    if exp.box:
+        text = text.replace(str(exp.box.path), "<sandbox>")
+        if exp.box.external:
+            text = text.replace(str(exp.box.external.folder), "<your files>")
+    return hide_identity(text)
 
 
 def _result(exp: Experiment) -> dict[str, Any] | None:
     result = exp.result
     if result is None:
         return None
+    main = _replica(exp, result["replica"])
+    return {
+        "replica": result["replica"], "healthy": result["healthy"],
+        "replicas": [_checked(exp, replica) for replica in result["replicas"]],
+        **_checked(exp, main),
+    }
+
+
+def _checked(exp: Experiment, result: dict[str, Any]) -> dict[str, Any]:
     fault, findings = exp.fault, result["l3"]["findings"]
+    if fault and fault["replica"] not in (None, result["kind"]):
+        fault = None
     problems = [f for f in findings if f["status"] != VERIFIED]
     score = result["score"]
     return {
+        **{name: result[name] for name in ("kind", "healthy", "location", "dataset")},
         "baselines": [
             {
                 **b,

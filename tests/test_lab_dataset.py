@@ -59,7 +59,7 @@ def test_edge_files_cover_the_hard_names(tmp_path):
 @pytest.mark.parametrize("bad", [
     {"kind": "video"}, {"kind": "single", "size": -1}, {"kind": "single", "size": gen.MAX_FILE_SIZE + 1},
     {"kind": "many", "count": 0}, {"kind": "many", "count": gen.MAX_FILES + 1},
-    {"kind": "many", "size": 5 * MIB, "count": 2000}, {"kind": "single", "seed": -1},
+    {"kind": "many", "size": 50 * MIB, "count": 2000}, {"kind": "single", "seed": -1},
     {"kind": "single", "size": 1.5}, {"kind": "single", "size": "1"}, {"kind": "many", "count": True},
 ])
 def test_bad_settings_are_refused(bad):

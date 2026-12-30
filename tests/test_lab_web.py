@@ -413,7 +413,7 @@ def test_unsafe_settings_do_not_start(env):
 
 def test_settings():
     local = Settings.from_environment({})
-    assert local.host == "127.0.0.1" and not local.public and local.max_file_mib == 4096
+    assert local.host == "127.0.0.1" and not local.public and local.max_file_mib == 65536
     hosted = Settings.from_environment(
         {"LAB_ALLOWED_HOSTS": "lab.example", "LAB_PASSWORD": PASSWORD, "LAB_MAX_FILES": "50"})
     assert hosted.public and hosted.max_file_mib == 256 and hosted.max_files == 50
@@ -574,8 +574,10 @@ def test_chunks_follow_l3_while_it_runs(serve):
         assert exp.progress.step == "clean_control" and exp.progress.findings
         assert set(_states(client)[1]) == {"pending"}
 
-        exp.progress = StepProgress("verify", 100, 6)
-        exp.progress.report({"bytes": 1, "files": 0, "findings": [],
+        exp.progress = exp.checks["local"] = StepProgress("verify", 100, 6)
+        rest = {"phase": "stored", "phases": {}, "uploaded": 0, "downloaded": 0, "requests": {},
+                "retries": 0}
+        exp.progress.report({**rest, "bytes": 1, "files": 0, "findings": [],
                              "offsets": {key: entry.chunks[1]["offset"] + 1}})
         states = _states(client)[1]
         assert [n for n, s in enumerate(states) if s == "reading"] == [first, first + 1]
@@ -585,12 +587,12 @@ def test_chunks_follow_l3_while_it_runs(serve):
 
         finding = {"file": entry.path, "key": key, "status": "CORRUPTED", "chunk_id": "1",
                    "observed_version_id": "1"}
-        exp.progress.report({"bytes": 2, "files": 1, "findings": [finding], "offsets": {}})
+        exp.progress.report({**rest, "bytes": 2, "files": 1, "findings": [finding], "offsets": {}})
         states = _states(client)[1]
         assert states[first:first + 2] == ["matched", "mismatch"]
         assert client.get(f"/api/chunks/{first}").json()["file_status"] == "CORRUPTED"
 
-        exp.progress.report({"bytes": 3, "files": 1, "findings": [], "offsets": {
+        exp.progress.report({**rest, "bytes": 3, "files": 1, "findings": [], "offsets": {
             e.replicas[0]["key"]: e.size for e in exp.manifest.files.values()}})
         assert "reading" in _states(client)[1]
         exp.state = State.CANCELLED  # what was decided stays, the rest was not checked

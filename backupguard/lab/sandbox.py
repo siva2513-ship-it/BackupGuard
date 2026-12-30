@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from filelock import FileLock, Timeout
 
+from ..backup import scan_source
 from ..storage import atomic_write_json, is_link, long_path
 
 MARKER = ".backupguard-lab.json"
@@ -43,6 +44,14 @@ def default_root() -> Path:
     return Path(tempfile.gettempdir()).resolve() / "backupguard-lab"
 
 
+@dataclass(frozen=True)
+class Source:
+    """Files outside the sandbox that are read where they are, and never changed."""
+
+    folder: Path
+    only: tuple[str, ...] | None = None  # names in ``folder``; None: everything in it
+
+
 @dataclass
 class Sandbox:
     """One experiment's folder and its temporary signing key."""
@@ -52,9 +61,11 @@ class Sandbox:
     lock: FileLock = field(repr=False)
     # Kept in memory only: never written to disk, printed or sent to the page.
     key_b64: str = field(repr=False)
+    external: Source | None = None
+    key_id: str = "lab"
 
     @classmethod
-    def create(cls, root: Path | None = None) -> "Sandbox":
+    def create(cls, root: Path | None = None, external: Source | None = None) -> "Sandbox":
         root = _prepare_root(root)
         experiment_id = secrets.token_hex(8)
         path = root / f"exp-{experiment_id}"
@@ -69,7 +80,7 @@ class Sandbox:
             shutil.rmtree(long_path(path), ignore_errors=True)
             _release(lock)
             raise
-        return cls(experiment_id, path, lock, _new_key())
+        return cls(experiment_id, path, lock, _new_key(), external)
 
     def replace_key(self) -> None:
         self.key_b64 = _new_key()
@@ -79,12 +90,26 @@ class Sandbox:
             raise SandboxError(f"not a sandbox folder: {name!r}")
         return self.path / name
 
+    @property
+    def source(self) -> Path:
+        """The folder with the originals. Only :meth:`file` gives access for changes."""
+        return self.external.folder if self.external else self.folder("source")
+
+    def originals(self) -> dict[str, Path]:
+        """Return the originals by name, without links."""
+        if self.external and self.external.only is not None:
+            folder = long_path(self.source)
+            return {name: folder / name for name in self.external.only}
+        return scan_source(self.source).files
+
     def file(self, folder: str, relative: str) -> Path:
         """Return an existing file that is safe to damage, or raise SandboxError.
 
         Refuses paths that leave the folder, links and junctions anywhere on
         the way, and files with a second name outside the sandbox.
         """
+        if folder == "source" and self.external:
+            raise SandboxError("your own files are never changed; this needs a copy of them")
         _check_owned(self.path)
         parts = PurePosixPath(relative).parts
         if (

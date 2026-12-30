@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -24,8 +24,11 @@ from ..status import TRUST_FAILURE, VERIFIED
 from ..storage import atomic_write_json, long_path
 from . import baseline
 from . import verification_adapter as engine
+from .cloud import Cloud
+from .content import Content, open_copy, open_file
 from .dataset_generator import (
     MAX_UPLOAD_SIZE,
+    MIB,
     Cancelled,
     DatasetSpec,
     Progress,
@@ -33,10 +36,14 @@ from .dataset_generator import (
     save_upload,
     space_needed,
 )
-from .fault_injector import FaultSpec, NotPossible, inject
+from .fault_injector import CloudReplica, FaultSpec, NotPossible, inject, why_not
 from .progress import StepProgress
-from .sandbox import LabError, Sandbox, require_space
+from .sandbox import LabError, Sandbox, Source, require_space
 from .scoring import score
+from .verification_adapter import LOCAL, S3, Target
+
+
+COPY_BELOW = 256 * MIB  # smaller datasets are copied into the sandbox
 
 
 class State(str, Enum):
@@ -64,6 +71,10 @@ ACTIONS = {
 RUNNING = {State.GENERATING, State.BACKING_UP, State.INJECTING, State.VERIFYING}
 
 
+# Storage modes: the replicas a backup makes
+MODES = {"local": (LOCAL,), "s3": (S3,), "both": (LOCAL, S3)}
+
+
 class InvalidAction(LabError):
     """The action is not allowed in the current state."""
 
@@ -76,8 +87,9 @@ class Event:
 
 
 class Experiment:
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(self, root: Path | None = None, cloud: Cloud | None = None) -> None:
         self.root = root
+        self.cloud = cloud
         self.state = State.IDLE
         self.box: Sandbox | None = None
         self.error: str | None = None
@@ -89,9 +101,18 @@ class Experiment:
         self.backup_summary: dict[str, Any] | None = None
         self.fault: dict[str, Any] | None = None  # never given to a verifier
         self.result: dict[str, Any] | None = None
-        self.manifest: Manifest | None = None  # the newest approved one
+        self.targets: tuple[Target, ...] = ()  # the replicas, once a backup was started
+        self.manifests: dict[str, Manifest] = {}  # the newest approved one of each replica
+        self.checks: dict[str, StepProgress] = {}  # of the last check, for each replica
         self._lock = threading.Lock()
         self._cancel = threading.Event()
+
+    @property
+    def manifest(self) -> Manifest | None:
+        """The manifest of the first replica. All of them describe the same files."""
+        for target in self.targets:
+            return self.manifests.get(target.kind)
+        return None
 
     def allowed_actions(self) -> set[str]:
         with self._lock:
@@ -138,19 +159,90 @@ class Experiment:
         )
         self.log("SUCCESS", "saved a copy of the uploaded file")
 
-    def create_backup(self) -> dict[str, Any]:
-        """Back up the source, then require a clean L3 check of the result."""
+    def load(self, source: Source, size: int, description: dict[str, Any]) -> None:
+        """Create a new sandbox for files that stay where they are.
+
+        A small dataset is copied into the sandbox, because then its originals
+        may be damaged too. A large one is only read.
+        """
+        originals = Sandbox.originals(_Outside(source))
+        copied = size <= COPY_BELOW
+        # Outside files need no room for themselves.
+        needed = [(name, path.stat().st_size) for name, path in originals.items()]
+        room = space_needed(needed) if copied else space_needed(needed) - size
+
+        def fill(folder: Path) -> None:
+            watch = self._watch("generate", size, len(originals))
+            done = 0
+            for name, path in originals.items() if copied else ():
+                target = long_path(folder).joinpath(*name.split("/"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(path, "rb") as src, open(target, "xb") as out:
+                    while block := src.read(1024 * 1024):
+                        if self._cancel.is_set():
+                            raise Cancelled("cancelled")
+                        out.write(block)
+                        watch.set_bytes(done := done + len(block))
+                times = path.stat()
+                os.utime(target, ns=(times.st_atime_ns, times.st_mtime_ns))
+            watch.end()
+
+        config = {"dataset": {**description, "copied": copied}, "content": "files chosen by the user"}
+        self._make_dataset(room, config, fill, None if copied else source)
+        how = "copied into the experiment" if copied else "used where they are, read only"
+        self.log("SUCCESS", f"loaded {len(originals)} files, {size} bytes, {how}")
+
+    def create_backup(self, mode: str = "local") -> dict[str, Any]:
+        """Back up the source to every replica of ``mode``, and check each one."""
+        if mode not in MODES:
+            raise LabError(f"unknown storage mode: {mode!r}")
         with self._step("backup"):
+            if S3 in MODES[mode]:
+                if self.cloud is None:
+                    raise LabError("cloud storage is not available here")
+                self.cloud.require(_measure(self._box())[0])
+            self.targets = tuple(self._target(kind) for kind in MODES[mode])
             self._backup_and_check("backup", "clean_control")
         files = self.backup_summary["files"]
         self.log("SUCCESS", f"backup ready; clean L3 control passed for {files} files")
         return self.backup_summary
 
+    def _target(self, kind: str) -> Target:
+        box = self._box()
+        if kind == LOCAL:
+            return engine.local_target(box)
+        cloud = self.cloud
+        return Target(S3, f"lab-{box.experiment_id}", cloud.location, cloud.environment(),
+                      cloud.config.upload_threads)
+
+    def target(self, kind: str | None) -> Target:
+        for target in self.targets:
+            if kind in (None, target.kind):
+                return target
+        raise InvalidAction("there is no such replica")
+
     def inject_fault(self, spec: FaultSpec) -> dict[str, Any]:
         """Damage the sandbox and return the record of what was changed."""
         with self._step("inject"):
+            box, target = self._box(), self.target(spec.replica)
+            spec = replace(spec, replica=target.kind)
+            if reason := why_not(box, [t.kind for t in self.targets], spec):
+                raise NotPossible(f"this fault is not possible here: {reason}")
+            replica = None
+            if target.kind == S3:
+                self.cloud.require()
+                store = self.cloud.store()
+                count = store.on_upload
+
+                def sent(size: int) -> None:
+                    if self._cancel.is_set():
+                        raise Cancelled("cancelled")
+                    count(size)
+
+                store.on_upload = sent
+                replica = CloudReplica(target.dataset, store)
             fault = inject(
-                self._box(), spec, lambda: self._backup_and_check("second_backup", "second_control")
+                box, spec, lambda: self._backup_and_check("second_backup", "second_control"), replica
             )
             atomic_write_json(self._box().folder("records") / "fault.json", fault)
             self.fault = fault
@@ -161,30 +253,24 @@ class Experiment:
         """Run the timestamp checks and L3 on the same files, then score L3."""
         with self._step("verify"):
             box, fault = self._box(), self.fault
+            self.checks = {}
             # First, because a simulated fault may edit an original during L3.
-            timestamps = [
-                baseline.check(box, method)
-                for method in (baseline.TIMESTAMP, baseline.TIMESTAMP_AND_SIZE)
-            ]
-            simulate = (fault["fault"], fault["key"]) if fault and fault["simulated"] else None
-            l3 = engine.run_verify(
-                box, self._cancel, lambda line: self.log("INFO", line), simulate,
-                self._watch_check("verify"),
-            )
-            self._record("verify", l3.seconds)
-
-            # The check has ended: only now is its result compared with the fault.
+            timestamps = {
+                target.kind: [
+                    baseline.check(box, method, self._cloud_copies(target))
+                    for method in (baseline.TIMESTAMP, baseline.TIMESTAMP_AND_SIZE)
+                ]
+                for target in self.targets
+            }
+            replicas = [self._check(target, timestamps[target.kind]) for target in self.targets]
+            # The one that was damaged is the one to show first.
+            main = next((r for r in replicas if fault and r["kind"] == fault["replica"]), replicas[0])
             result = {
                 "experiment_id": box.experiment_id,
-                "baselines": [asdict(b) for b in timestamps],
-                "l3": {
-                    "exit_code": l3.exit_code,
-                    "seconds": l3.seconds,
-                    "bytes_read": l3.audit["bytes_read"] if l3.audit else None,
-                    "manifest_trust": _manifest_trust(l3),
-                    "findings": l3.findings,
-                },
-                "score": asdict(score(fault, l3.findings, self.manifest)),
+                "replica": main["kind"],
+                "healthy": all(r["healthy"] for r in replicas),
+                "replicas": replicas,
+                **{name: main[name] for name in ("baselines", "l3", "score")},
             }
             atomic_write_json(box.folder("records") / "result.json", result)
             self.result = result
@@ -196,22 +282,78 @@ class Experiment:
         )
         return result
 
-    def _backup_and_check(self, backup_name: str, control_name: str) -> None:
-        box = self._box()
-        size, files = _measure(box.folder("source"))
-        watch = self._watch(backup_name, size, files)
-        backup = engine.run_backup(box, self._cancel, lambda line: self.log("INFO", line), watch)
-        if backup.exit_code != 0:
-            raise LabError(f"the backup ended with exit code {backup.exit_code}; see the log")
-        self._record(backup_name, backup.seconds)
-        manifest = engine.read_manifest(box)
-        watch = self._watch(control_name, 2 * size, files)
-        control = engine.run_verify(
-            box, self._cancel, lambda line: self.log("INFO", line), progress=watch
+    def _check(self, target: Target, timestamps: list[baseline.BaselineResult]) -> dict[str, Any]:
+        """Let L3 check one replica, and only then compare its answer with the fault."""
+        fault = self.fault
+        if fault and fault["replica"] not in (None, target.kind):
+            fault = None  # this replica was left alone
+        simulate = (fault["fault"], fault["key"]) if fault and fault["simulated"] else None
+        step = _step_name("verify", target)
+        watch = self.checks[target.kind] = self._watch_check(step, target)
+        l3 = engine.run_verify(
+            self._box(), self._cancel, self._output(target), simulate, watch, target,
+            (fault or {}).get("cloud_fault"),
         )
-        _require_clean(control, len(manifest.files))
-        self._record(control_name, control.seconds)
-        self.manifest = manifest
+        self._record(step, l3.seconds)
+        found = score(fault, l3.findings, self.manifests[target.kind])
+        return {
+            "kind": target.kind,
+            "location": target.location if target.kind == S3 else None,
+            "dataset": target.dataset,
+            "healthy": bool(l3.findings) and all(f["status"] == VERIFIED for f in l3.findings),
+            "baselines": [asdict(b) for b in timestamps],
+            "l3": {
+                "exit_code": l3.exit_code,
+                "seconds": l3.seconds,
+                "bytes_read": l3.audit["bytes_read"] if l3.audit else None,
+                "manifest_trust": _manifest_trust(l3),
+                "findings": l3.findings,
+                "cloud": watch.summary()["cloud"] if target.kind == S3 else None,
+            },
+            "score": asdict(found),
+        }
+
+    def _cloud_copies(self, target: Target) -> Callable[[], dict[str, Any]] | None:
+        """Return how to list the newest copy of each file, as S3 describes it."""
+        if target.kind != S3:
+            return None
+
+        def find() -> dict[str, baseline.CopyDetails]:
+            store, prefix = self.cloud.store(), f"backups/{target.dataset}/data/"
+            copies = {}
+            for obj in store.list(prefix):  # sorted, so later versions come last
+                copies[obj.path[len(prefix):].partition("/")[2]] = obj
+            fault = self.fault or {}
+            if variant := fault.get("variant_key"):  # what the damaged replica serves
+                copies[fault["file"]] = store.head(variant)
+            return {
+                name: baseline.CopyDetails(int(obj.last_modified.timestamp() * 10**9), obj.size)
+                for name, obj in copies.items()
+            }
+
+        return find
+
+    def open(self, path: str, replica: str | None) -> Content:
+        """Open an original (``replica`` is None) or a stored copy for reading."""
+        box = self._box()
+        manifest = self.manifests.get(replica) if replica else self.manifest
+        if manifest is None or path not in manifest.files:
+            raise InvalidAction("there is no backup of this file now")
+        if replica is None:
+            return open_file(long_path(box.source) / path)
+        entry = manifest.files[path]
+        if replica == LOCAL:
+            return open_file(box.file("store", entry.replicas[0]["key"]))
+        return open_copy(self.cloud.store(), entry, (self.fault or {}).get("cloud_fault"))
+
+    def _output(self, target: Target) -> engine.Output:
+        prefix = "" if len(self.targets) == 1 else f"[{target.kind}] "
+        return lambda line: self.log("INFO", prefix + line)
+
+    def _backup_and_check(self, backup_name: str, control_name: str) -> None:
+        for target in self.targets:
+            control = self._back_up_one(target, backup_name, control_name)
+        manifest = self.manifest
         entries = manifest.files.values()
         self.backup_summary = {
             "files": len(manifest.files),
@@ -222,7 +364,33 @@ class Experiment:
             "manifest_authenticated": True,  # read_manifest raises otherwise
             "sha256": {path: e.sha256 for path, e in manifest.files.items()},
             "control_bytes_read": control.audit["bytes_read"],
+            "replicas": [
+                {"kind": t.kind, "dataset": t.dataset,
+                 "location": t.location if t.kind == S3 else None}
+                for t in self.targets
+            ],
         }
+
+    def _back_up_one(
+        self, target: Target, backup_name: str, control_name: str
+    ) -> engine.VerifyResult:
+        box, output = self._box(), self._output(target)
+        size, files = _measure(box)
+        step = _step_name(backup_name, target)
+        # Each byte is read, cut into chunks, hashed, stored and read back.
+        watch = self._watch(step, size, files, 5 * size)
+        backup = engine.run_backup(box, self._cancel, output, watch, target)
+        if backup.exit_code != 0:
+            raise LabError(f"the backup ended with exit code {backup.exit_code}; see the log")
+        self._record(step, backup.seconds)
+        manifest = engine.read_manifest(box, target.dataset)
+        step = _step_name(control_name, target)
+        watch = self._watch(step, 2 * size, files)
+        control = engine.run_verify(box, self._cancel, output, progress=watch, target=target)
+        _require_clean(control, len(manifest.files))
+        self._record(step, control.seconds)
+        self.manifests[target.kind] = manifest
+        return control
 
     def cancel(self) -> bool:
         """Ask the running step to stop. Returns False if nothing is running."""
@@ -240,17 +408,19 @@ class Experiment:
             if self.box:
                 self.box.delete()
             self.box = self.error = self.dataset = self.backup_summary = None
-            self.fault = self.result = self.manifest = None
+            self.fault = self.result = None
+            self.targets, self.manifests, self.checks = (), {}, {}
             self.events, self.metrics, self.usage = [], {}, {}
             self.progress = None
             self.state = State.IDLE
 
     def _make_dataset(
-        self, needed: int, config: dict[str, Any], fill: Callable[[Path], object]
+        self, needed: int, config: dict[str, Any], fill: Callable[[Path], object],
+        external: Source | None = None,
     ) -> None:
         require_space(needed, self.root)
         with self._step("generate"):
-            box = Sandbox.create(self.root)
+            box = Sandbox.create(self.root, external)
             with self._lock:
                 self.box = box
             self.dataset = config["dataset"]
@@ -265,23 +435,30 @@ class Experiment:
             raise InvalidAction("there is no dataset yet")
         return self.box
 
-    def _watch(self, step: str, size: int, files: int) -> StepProgress:
-        self.progress = StepProgress(step, size, files)
+    def _watch(self, step: str, size: int, files: int, work: int | None = None) -> StepProgress:
+        self.progress = StepProgress(step, size, files, work)
         return self.progress
 
-    def _watch_check(self, step: str) -> StepProgress:
+    def _watch_check(self, step: str, target: Target) -> StepProgress:
         # L3 reads every stored copy, and every original to compare it.
-        entries = self.manifest.files.values()
+        entries = self.manifests[target.kind].files.values()
         return self._watch(step, 2 * sum(e.size for e in entries), len(entries))
 
     def _record(self, step: str, seconds: float) -> None:
         self.metrics[step] = seconds
         if self.progress and self.progress.step == step:
             self.usage[step] = {**self.progress.summary(), "seconds": seconds}
+            self._count_cloud(self.progress)
         atomic_write_json(
             self._box().folder("records") / "metrics.json",
             {"seconds": self.metrics, "usage": self.usage},
         )
+
+    def _count_cloud(self, progress: StepProgress) -> None:
+        used = progress.summary()["cloud"]
+        if self.cloud and used["requests"] and not progress.counted:
+            progress.counted = True
+            self.cloud.used(**used)
 
     @contextmanager
     def _step(self, action: str) -> Iterator[None]:
@@ -312,6 +489,7 @@ class Experiment:
     def _stop(self, state: State, level: str, message: str) -> None:
         if self.progress:
             self.progress.end()
+            self._count_cloud(self.progress)
         try:
             self.log(level, message)
         except OSError:
@@ -320,14 +498,25 @@ class Experiment:
             self.error, self.state = message, state
 
 
-def _measure(folder: Path) -> tuple[int, int]:
-    """Return the size and number of the files in ``folder``."""
-    size = files = 0
-    for current, _, names in os.walk(long_path(folder)):
-        for name in names:
-            size += os.stat(os.path.join(current, name)).st_size
-            files += 1
-    return size, files
+@dataclass(frozen=True)
+class _Outside:
+    """Lets ``Sandbox.originals`` list files before there is a sandbox."""
+
+    external: Source
+
+    @property
+    def source(self) -> Path:
+        return self.external.folder
+
+
+def _step_name(step: str, target: Target) -> str:
+    return step if target.kind == LOCAL else f"{step}_{target.kind}"
+
+
+def _measure(box: Sandbox) -> tuple[int, int]:
+    """Return the size and number of the originals."""
+    originals = box.originals().values()
+    return sum(path.stat().st_size for path in originals), len(originals)
 
 
 def _manifest_trust(l3: engine.VerifyResult) -> str:

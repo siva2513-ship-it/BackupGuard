@@ -29,7 +29,8 @@ from ..status import (
     VERIFIED,
 )
 from . import baseline
-from .fault_injector import SILENT
+from .cloud_store import STORED_FAULT
+from .fault_injector import HEALTHY_COPY, SILENT
 
 EXPECTED = {
     **dict.fromkeys(SILENT, CORRUPTED),
@@ -78,10 +79,13 @@ def score(
 ) -> Score:
     """Score the findings of one check. ``fault`` is None for a healthy backup."""
     problems = [f for f in findings if f["status"] != VERIFIED]
-    if fault is None:
+    if fault is None or fault["fault"] == HEALTHY_COPY:
         return _score_healthy(findings, problems)
 
-    expected = EXPECTED[fault["fault"]]
+    # The variant is another object with its own version, so L3 sees that the
+    # copy was replaced, not that the recorded one went bad.
+    stored = fault.get("method") == STORED_FAULT
+    expected = CONTENT_MISMATCH if stored else EXPECTED[fault["fault"]]
     about = [f for f in problems if _is_about(f, fault)]
     false_alarms = [f for f in problems if f not in about]
     observed = _statuses(about) or ([VERIFIED] if findings else [])
@@ -116,7 +120,7 @@ def baseline_outcome(verdict: str, fault: dict[str, Any] | None) -> str | None:
         return None  # it happens during L3, after the timestamp checks have ended
     if verdict == baseline.COULD_NOT_CHECK:
         return INCONCLUSIVE
-    if fault:
+    if fault and fault["fault"] != HEALTHY_COPY:
         return DETECTED if verdict == baseline.PROBLEM else MISSED
     return FALSE_ALARM if verdict == baseline.PROBLEM else CORRECTLY_HEALTHY
 

@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +29,33 @@ from .sandbox import LabError, Sandbox
 from .worker import PREFIX
 
 DATASET = "lab"
-KEY_ID = "lab"
 POLL_SECONDS = 0.05
+STOP_SECONDS = 60  # for a cloud upload to end cleanly before it is killed
+LOCAL, S3 = "local", "s3"
 
 Output = Callable[[str], None]
 
 _REPORT = re.compile(r"backupguard: ([A-Z_]+): (.*)")  # written by backup.report()
+
+
+@dataclass(frozen=True)
+class Target:
+    """One replica: the store it is in, and the dataset name it has there.
+
+    As SRS FR-01 describes, a second replica is the same source backed up as a
+    second dataset, with its own signed manifests and its own check.
+    """
+
+    kind: str  # LOCAL or S3
+    dataset: str
+    location: str
+    # For S3: how the command finds the credentials. Never logged or shown.
+    environment: dict[str, str] = field(default_factory=dict, repr=False)
+    upload_threads: int | None = None
+
+
+def local_target(box: Sandbox) -> Target:
+    return Target(LOCAL, DATASET, str(box.folder("store")))
 
 
 @dataclass(frozen=True)
@@ -58,10 +79,11 @@ def run_backup(
     cancel: threading.Event,
     output: Output,
     progress: StepProgress | None = None,
+    target: Target | None = None,
 ) -> CommandResult:
-    source, store = str(box.folder("source")), str(box.folder("store"))
-    command = ["backup", source, store, "--dataset", DATASET]
-    return _run(box, command, cancel, output, progress=progress)
+    target = target or local_target(box)
+    command = ["backup", str(box.source), target.location, "--dataset", target.dataset]
+    return _run(box, command, cancel, output, progress=progress, target=target)
 
 
 def run_verify(
@@ -70,12 +92,17 @@ def run_verify(
     output: Output,
     simulate: tuple[str, str] | None = None,
     progress: StepProgress | None = None,
+    target: Target | None = None,
+    cloud_fault: dict[str, Any] | None = None,
 ) -> VerifyResult:
     """Run the full L3 check and return what it reported.
 
-    ``simulate`` is a fault from ``worker.py`` and the file it affects.
+    ``simulate`` is a fault from ``worker.py`` and the file it affects, and
+    ``cloud_fault`` one from ``cloud_store.py``. They change what the storage
+    does. The verifier is not told.
     """
-    audits = box.folder("state") / "audits" / DATASET
+    target = target or local_target(box)
+    audits = box.folder("state") / "audits" / target.dataset
     before = set(audits.glob("*.json"))
     lines: list[str] = []
 
@@ -83,8 +110,8 @@ def run_verify(
         lines.append(line)
         output(line)
 
-    command = ["verify", DATASET, "--level", "L3", "--strict"]
-    result = _run(box, command, cancel, keep, simulate, progress)
+    command = ["verify", target.dataset, "--level", "L3", "--strict"]
+    result = _run(box, command, cancel, keep, simulate, progress, target, cloud_fault)
     code = result.exit_code
     new = set(audits.glob("*.json")) - before
     if len(new) > 1:
@@ -107,20 +134,20 @@ def run_verify(
     raise LabError(f"verify wrote no audit (exit code {code}); see the log")
 
 
-def read_manifest(box: Sandbox) -> Manifest:
+def read_manifest(box: Sandbox, dataset: str = DATASET) -> Manifest:
     """Return the newest approved manifest, checking its signature and chain."""
     keys = KeyStore()
-    keys.add_key(KEY_ID, box.key_b64)
-    folder = box.folder("state") / "manifests" / DATASET
-    return ManifestStore(folder, keys, DATASET).read_latest_manifest()
+    keys.add_key(box.key_id, box.key_b64)
+    folder = box.folder("state") / "manifests" / dataset
+    return ManifestStore(folder, keys, dataset).read_latest_manifest()
 
 
-def _environment(box: Sandbox) -> dict[str, str]:
+def _environment(box: Sandbox, target: Target | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AWS_", "HMAC_", "LAB_"))}
     nowhere = str(box.folder("tmp") / "none")
     tmp = str(box.folder("tmp"))
     env.update(
-        HMAC_KEY_ID=KEY_ID,
+        HMAC_KEY_ID=box.key_id,
         HMAC_KEY_B64=box.key_b64,
         AWS_SHARED_CREDENTIALS_FILE=nowhere,
         AWS_CONFIG_FILE=nowhere,
@@ -131,7 +158,24 @@ def _environment(box: Sandbox) -> dict[str, str]:
         PYTHONUNBUFFERED="1",
         TMP=tmp, TEMP=tmp, TMPDIR=tmp,  # staging files are deleted with the sandbox
     )
+    if target and target.kind == S3:
+        for name in ("AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"):
+            del env[name]
+        env.update(target.environment)
     return env
+
+
+def _options(
+    box: Sandbox, target: Target | None, cloud_fault: dict[str, Any] | None
+) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    if box.external and box.external.only is not None:
+        options["only"] = list(box.external.only)
+    if target and target.kind == S3:
+        options.update(stoppable=True, upload_threads=target.upload_threads)
+    if cloud_fault:
+        options["cloud_fault"] = cloud_fault
+    return options
 
 
 def _run(
@@ -141,16 +185,24 @@ def _run(
     output: Output,
     simulate: tuple[str, str] | None = None,
     progress: StepProgress | None = None,
+    target: Target | None = None,
+    cloud_fault: dict[str, Any] | None = None,
 ) -> CommandResult:
     if cancel.is_set():
         raise Cancelled("cancelled")
     options = ["--simulate", *simulate] if simulate else []
+    chosen = _options(box, target, cloud_fault)
+    if chosen:
+        path = box.folder("tmp") / "options.json"
+        path.write_text(json.dumps(chosen), encoding="utf-8")
+        options += ["--options", str(path)]
+    stoppable = "stoppable" in chosen
     started = time.perf_counter()
     process = subprocess.Popen(
         [sys.executable, "-m", "backupguard.lab.worker", *options, *arguments],
         cwd=box.path,
-        env=_environment(box),
-        stdin=subprocess.DEVNULL,
+        env=_environment(box, target),
+        stdin=subprocess.PIPE if stoppable else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         encoding="utf-8",
@@ -170,6 +222,12 @@ def _run(
     try:
         while process.poll() is None:
             if cancel.wait(POLL_SECONDS):
+                if stoppable:  # it then removes the parts of an unfinished upload
+                    process.stdin.close()
+                    try:
+                        process.wait(STOP_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        pass
                 raise Cancelled("cancelled")
             if progress:
                 progress.sample(process.pid)
@@ -179,6 +237,8 @@ def _run(
         process.wait()
         reader.join(timeout=5)
         process.stdout.close()
+        if process.stdin:
+            process.stdin.close()
         if progress:
             progress.end()
     return CommandResult(process.returncode, time.perf_counter() - started)

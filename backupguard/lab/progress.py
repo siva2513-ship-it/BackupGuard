@@ -22,7 +22,9 @@ RELIABLE_SHARE = 0.05
 class StepProgress:
     """Written by the threads of one step, read by the web server."""
 
-    def __init__(self, step: str, total_bytes: int, total_files: int) -> None:
+    def __init__(
+        self, step: str, total_bytes: int, total_files: int, work: int | None = None
+    ) -> None:
         self.step = step
         self.total_bytes = total_bytes
         self.total_files = total_files
@@ -31,6 +33,13 @@ class StepProgress:
         # L3's findings so far, by file, and the bytes read of each stored copy.
         self.findings: dict[str, dict[str, Any]] = {}
         self.offsets: dict[str, int] = {}
+        # What was done with the bytes (the names are in worker.py). A backup
+        # handles every byte several times, so ``work`` is more than the size.
+        self.phase: str | None = None
+        self.phases: dict[str, int] = {}
+        self.work = work or total_bytes
+        self.cloud = {"uploaded": 0, "downloaded": 0, "requests": {}, "retries": 0}
+        self.counted = False  # in the totals of cloud.py
         self._lock = threading.Lock()
         self._started = time.perf_counter()
         self._first_byte: float | None = None
@@ -62,6 +71,10 @@ class StepProgress:
                 self.done_files = message["files"]
                 self.offsets.update(message["offsets"])
                 self.findings.update((f["file"], f) for f in message["findings"])
+                self.phase, self.phases = message["phase"], message["phases"]
+                self.cloud = {name: message[name] for name in self.cloud}
+                if self._first_byte is None and any(self.phases.values()):
+                    self._first_byte = time.perf_counter()
             if "cpu_seconds" in message:  # the exact figures, at the end
                 self._cpu_seconds = message["cpu_seconds"]
                 self._peak_memory = max(self._peak_memory or 0, message["peak_memory"])
@@ -116,6 +129,7 @@ class StepProgress:
                 # Percent of one processor core, over the whole step.
                 "cpu_percent": 100 * cpu / seconds if cpu is not None and seconds else None,
                 "peak_memory": self._peak_memory,
+                "cloud": dict(self.cloud),
             }
 
     def snapshot(self) -> dict[str, Any]:
@@ -124,7 +138,8 @@ class StepProgress:
             now = self._ended or time.perf_counter()
             # Some reads are repeated, so the count can pass the total.
             done = min(self.done_bytes, self.total_bytes)
-            share = done / self.total_bytes if self.total_bytes else None
+            worked = min(sum(self.phases.values()) or done, self.work)
+            share = worked / self.work if self.work else None
             reading = now - self._first_byte if self._first_byte else 0
             speed = self.done_bytes / reading if reading > 0.1 else None
             reliable = (
@@ -140,7 +155,11 @@ class StepProgress:
                 "total_files": self.total_files,
                 "elapsed": now - self._started,
                 "bytes_per_second": speed,
-                "remaining": (self.total_bytes - done) / speed if reliable and speed else None,
+                "remaining": (self.work - worked) * reading / worked if reliable else None,
+                "share": share,
+                "phase": self.phase if self._ended is None else None,
+                "phases": dict(self.phases),
+                "cloud": dict(self.cloud),
                 "cpu_percent": self._cpu_percent,
                 "memory": self._memory,
                 "peak_memory": self._peak_memory,

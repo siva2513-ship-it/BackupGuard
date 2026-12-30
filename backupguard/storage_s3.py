@@ -81,13 +81,16 @@ class S3Store(Store):
     on_upload: Optional[Callable[[int], None]] = None
     upload_threads = UPLOAD_THREADS
 
-    def __init__(self, bucket: str, prefix: str = "") -> None:
+    def __init__(
+        self, bucket: str, prefix: str = "", session: Optional[boto3.Session] = None
+    ) -> None:
         self.bucket = bucket
         self.prefix = prefix.strip("/")
         with self._translate_errors(bucket):
             # The SDK would stop at the first bad checksum. BackupGuard compares
             # its own hashes instead, so it can name the damaged part.
-            self._s3 = boto3.client("s3", config=Config(response_checksum_validation="when_required"))
+            config = Config(response_checksum_validation="when_required")
+            self._s3 = (session or boto3).client("s3", config=config)
         self._versioning_checked = False
         self._store_id: Optional[str] = None
 
