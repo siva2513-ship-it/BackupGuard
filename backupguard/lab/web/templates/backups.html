@@ -1,2 +1,25 @@
 {% extends "base.html" %}
-{% block main %}<h1>{{ title }}</h1>{% endblock %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <form class="panel" id="form"><header><h2>Make a backup</h2></header><div class="body">
+    <div class="fields">
+      <div><label for="dataset">Dataset</label><select id="dataset"></select></div>
+      <fieldset><legend class="label">Storage</legend><div class="row">
+        <label class="inline"><input type="radio" name="mode" value="local" checked> Local storage</label>
+        <label class="inline"><input type="radio" name="mode" value="s3"> AWS S3</label>
+        <label class="inline"><input type="radio" name="mode" value="both"> Both</label></div></fieldset>
+      <div><label class="sr" for="start">Start</label><button class="btn primary" id="start" disabled>Back up</button></div>
+    </div>
+    <p class="note field">Only new and changed files are stored again. Old versions are kept: BackupGuard never overwrites or deletes a backup. Before anything goes to S3, you see how much it is and confirm it.</p>
+  </div></form>
+  <section class="panel" id="job" hidden><header><h2 id="job-title"></h2><button class="btn sm danger" id="job-cancel" type="button">Cancel</button></header>
+  <div class="body"><div class="meter"><i id="job-bar"></i></div><dl class="facts flow field" id="job-facts"></dl><details class="field"><summary class="muted small">Output of the command</summary><div class="log" id="job-log" tabindex="0"></div></details></div></section>
+  <section class="panel"><header><h2>Backups</h2></header><div class="scroll" id="list"></div></section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/flow.js" defer></script>
+<script src="/static/library_job.js" defer></script>
+<script src="/static/backups.js" defer></script>
+{% endblock %}

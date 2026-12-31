@@ -5,6 +5,8 @@ Team: Hustlrs, ABH26-CLD-G14.
 
 This vault is the design knowledge base for BackupGuard. Use the graph view in Obsidian to see how requirements, acceptance criteria, architecture sections, MVP hours, experiments, and faults connect.
 
+**To run the web app**, run `python -m backupguard.lab`; see [USER_GUIDE.md](USER_GUIDE.md).
+
 ## Map of Contents
 
 - [[00_Map of Contents]] — central hub for every note in this vault

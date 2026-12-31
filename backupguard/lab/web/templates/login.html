@@ -1,12 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Log in{% endblock %}
-{% block main %}
-<form class="lab-card lab-login mx-auto" id="login">
-  <h1 class="h5 mb-3">Log in</h1>
-  <label class="form-label" for="password">Password</label>
-  <input class="form-control" id="password" type="password" autocomplete="current-password" required autofocus>
-  <p class="lab-problem mt-2 mb-0" id="login-problem" role="alert" hidden></p>
-  <button class="btn btn-primary w-100 mt-3">Open the Lab</button>
-</form>
+{% block plain %}
+<form class="panel login" id="login"><header><h2>Log in to BackupGuard</h2></header><div class="body">
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password" required autofocus>
+  <p class="problem field" id="login-problem" role="alert" hidden></p>
+  <button class="btn primary wide field">Log in</button></div></form>
 {% endblock %}
 {% block scripts %}<script src="/static/login.js" defer></script>{% endblock %}

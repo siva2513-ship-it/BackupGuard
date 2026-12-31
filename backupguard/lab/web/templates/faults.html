@@ -1,2 +1,21 @@
 {% extends "base.html" %}
-{% block main %}<h1>{{ title }}</h1>{% endblock %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <p class="note">Every kind of damage the Lab can make, and what L3 should answer. Damage only ever reaches an experiment: your own files, your lasting backups and existing objects in S3 cannot be chosen.</p>
+  <p class="note" id="about"></p>
+  {% for title, group in faults %}
+  <section class="panel"><header><h2>{{ title }}</h2></header><div class="scroll"><table>
+    <thead><tr><th scope="col">Damage</th><th scope="col">L3 should report</th><th scope="col">Local backup</th><th scope="col">S3: change what is read</th><th scope="col">S3: upload a damaged variant</th><th scope="col">In the experiment now</th><th scope="col"><span class="sr">Use</span></th></tr></thead>
+    <tbody>{% for id, name in group.items() %}<tr>
+      <th scope="row">{{ name }}</th><td class="mono">{{ expected.get(id, "VERIFIED") }}</td>
+      <td>{{ "no" if id == "healthy_copy" else "yes" }}</td><td>{{ "yes" if id in in_cloud["read"] else "no" }}</td>
+      <td>{% if id == "healthy_copy" %}yes{% elif id in in_cloud["stored"] %}yes, as CONTENT_MISMATCH{% else %}no{% endif %}</td>
+      <td class="muted" data-now="{{ id }}"></td><td><a class="btn sm" href="/lab?fault={{ id }}">Use in the Lab</a></td></tr>
+    {% endfor %}</tbody></table></div></section>
+  {% endfor %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/faults.js" defer></script>
+{% endblock %}

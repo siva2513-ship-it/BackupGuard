@@ -1,2 +1,18 @@
 {% extends "base.html" %}
-{% block main %}<h1>{{ title }}</h1>{% endblock %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <div class="grid">
+    <section class="panel c5"><header><h2>Checks</h2>
+      <select class="auto sm-input" id="filter" aria-label="Result"><option value="">All</option><option value="bad">Not passed</option><option value="good">Passed</option></select>
+      <span class="muted small" id="total"></span></header><div class="scroll audit-list" id="list" tabindex="0"></div></section>
+    <section class="panel c7"><header><h2 id="title">Record</h2><button class="btn sm" id="download" type="button" disabled>Download JSON</button></header><div class="body" id="record"><p class="muted">Choose a check to see its record, exactly as the verifier wrote it.</p></div></section>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js" defer></script>
+<script src="/static/content_view.js" defer></script>
+<script src="/static/audit_view.js" defer></script>
+<script src="/static/audits.js" defer></script>
+{% endblock %}

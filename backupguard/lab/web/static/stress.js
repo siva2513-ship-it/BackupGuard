@@ -2,8 +2,7 @@
 /* The stress test page. */
 
 (() => {
-  const $ = (id) => document.getElementById(id);
-  const { amount, speed, time } = progressView;
+  const $ = byId, time = duration;
   const STYLE = { PASSED: "healthy", FAILED: "corrupted", ERROR: "corrupted", CANCELLED: "warning" };
   const STEPS = { generate: "Generating files", backup: "Backing up", clean_control: "Clean L3 control", verify: "L3 check" };
   let drawn = "", listed = "";
@@ -14,7 +13,13 @@
     $("custom-run").disabled = busy;
     $("cancel").disabled = !running;
     $("running").textContent = live ? `Running: ${live.name} (${live.state})` : busy ? "Another page of the Lab is working." : "Nothing is running.";
-    progressView.update(live && live.progress);
+    const p = live && live.progress;
+    $("progress-box").hidden = !p;
+    if (p) {
+      $("progress-step").textContent = STEP_NAMES[p.step] || p.step;
+      $("progress-bar").style.width = `${100 * (p.share || 0)}%`;
+      progressFacts($("progress-facts"), p);
+    }
     const key = JSON.stringify(runs);
     if (key !== drawn) { drawn = key; results(runs); }
   }
@@ -24,7 +29,7 @@
     if (key === listed) return;
     listed = key;
     table($("workloads"), workloads.map((w) => {
-      const cell = element("td"), button = element("button", "Run", "btn btn-sm btn-outline-light");
+      const cell = element("td"), button = element("button", "Run", "btn sm");
       button.type = "button";
       button.dataset.workload = w.id;
       button.dataset.blocked = w.problem ? "yes" : "no";
@@ -54,7 +59,7 @@
     })));
     table($("runs"), runs.map((r) => {
       const state = element("td");
-      state.append(element("span", r.state, `lab-badge ${STYLE[r.state]}`));
+      state.append(element("span", r.state, `badge ${STYLE[r.state]}`));
       const step = (name) => r.steps[name] ? time(r.steps[name].seconds) : "not reached";
       return [r.name, state, r.problem || (r.observed.length ? `${r.observed.join(", ")}${r.located ? ", right chunk" : ""}` : "no answer"),
         amount(r.bytes), r.chunks === null ? "not reached" : r.chunks.toLocaleString("en"), step("backup"), step("verify"),

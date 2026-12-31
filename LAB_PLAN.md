@@ -48,9 +48,9 @@ purpose, and shows whether the real verifier notices.
 ## Decisions
 
 - **FastAPI**, as in `ARCHITECTURE.md` section 14 (decided 2026-12-31).
-- **The web page will be hosted on AWS** (decided 2026-12-31), so it must be safe on a public address.
+- **The web app runs on this computer only**, on port 5000 (decided 2026-12-31; this replaces the earlier plan to host it on AWS). AWS is used only as S3 storage. The login and limits for a public server still exist but are not used.
 
-## What hosting on AWS changes
+## What hosting on AWS would change (earlier plan, not followed)
 
 | Need | When |
 |---|---|
@@ -155,7 +155,7 @@ cd $HOME\projects\BackupGuard
 python -m backupguard.lab
 ```
 
-Then open http://127.0.0.1:8000. Press Ctrl+C to stop; every experiment is deleted.
+Then open http://127.0.0.1:5000 (8000 before the upgrade). Press Ctrl+C to stop; every experiment is deleted.
 
 ### Settings (environment variables)
 
@@ -163,7 +163,7 @@ Then open http://127.0.0.1:8000. Press Ctrl+C to stop; every experiment is delet
 |---|---|---|
 | `LAB_PASSWORD` | none | required, 12 characters or more |
 | `LAB_ALLOWED_HOSTS` | `localhost,127.0.0.1` | your domain name; exact names only |
-| `LAB_HOST`, `LAB_PORT` | `127.0.0.1`, `8000` | |
+| `LAB_HOST`, `LAB_PORT` | `127.0.0.1`, `5000` | |
 | `LAB_MAX_FILE_MIB`, `LAB_MAX_TOTAL_MIB` | 4096, 8192 | 256, 256 |
 | `LAB_MAX_FILES`, `LAB_MAX_UPLOAD_MIB` | 10000, 100 | 1000, 20 |
 | `LAB_MAX_VISITORS`, `LAB_MAX_RUNNING` | 5, 2 | 5, 1 |

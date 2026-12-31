@@ -59,6 +59,8 @@ function duration(value) {
   if (value < 0.1) return `${(1000 * value).toFixed(1)} ms`;
   return value < 60 ? `${value.toFixed(1)} s` : `${Math.floor(value / 60)} min ${Math.floor(value % 60)} s`;
 }
+/* Audit records keep whole seconds only. */
+const whole = (seconds) => seconds === null || seconds === undefined ? null : seconds < 1 ? "under 1 s" : duration(seconds).replace(".0 s", " s");
 const when = (iso) => iso ? new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "never";
 const hex = (value) => value.toString(16).toUpperCase().padStart(2, "0");
 
@@ -214,7 +216,8 @@ async function copyText(text) {
 
 /* Asks again after a while, sooner while something is running. */
 function poll(path, show, slow = 3000) {
-  let timer = 0, turn = 0;
+  let timer = 0, turn = 0, missed = 0;
+  const LOST = "The BackupGuard server does not answer.";
   async function refresh() {
     clearTimeout(timer);
     const mine = ++turn;
@@ -222,10 +225,13 @@ function poll(path, show, slow = 3000) {
     try {
       const state = await labGet(path);
       if (mine !== turn) return;
+      missed = 0;
+      if (byId("problem")?.textContent === LOST) problem(""); /* it answers again */
       show(state);
       if (state.busy || state.running) pause = 400;
     } catch (error) {
-      if (mine === turn) problem(error instanceof TypeError ? "The BackupGuard server does not answer." : error.message);
+      if (mine === turn && !(error instanceof TypeError)) problem(error.message);
+      else if (mine === turn && ++missed > 1) problem(LOST); /* one missed answer is not an outage */
     }
     if (mine === turn) timer = setTimeout(refresh, pause);
   }

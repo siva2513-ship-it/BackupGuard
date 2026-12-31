@@ -1,2 +1,62 @@
 {% extends "base.html" %}
-{% block main %}<h1>{{ title }}</h1>{% endblock %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <section class="panel">
+    <header><h2>Datasets</h2>
+      <button class="btn sm primary" id="pick-folder" type="button">Choose folder</button>
+      <button class="btn sm" id="pick-files" type="button">Choose files</button>
+      <button class="btn sm" id="open-upload" type="button">Upload a copy</button>
+      <button class="btn sm" id="open-synthetic" type="button">Generate test data</button>
+    </header>
+    <div id="add-upload" class="body" hidden>
+      <div class="grid">
+        <div class="c5 stack">
+          <div class="drop" id="drop">Drop files or folders here</div>
+          <div class="row">
+            <label class="btn sm" for="files">Select files</label><input class="sr" id="files" type="file" multiple>
+            <label class="btn sm" for="folder">Select folder</label><input class="sr" id="folder" type="file" webkitdirectory>
+          </div>
+          <p class="note">This makes a copy, piece by piece, and works for files of any size that fits on the disk. Choose folder and Choose files above do not copy anything and are faster for large data.</p>
+        </div>
+        <div class="c7"><div id="uploads" class="stack"></div></div>
+      </div>
+    </div>
+    <form id="add-synthetic" class="body" hidden>
+      <div class="fields">
+        <div><label for="s-kind">Files</label><select id="s-kind"><option value="single">One file</option><option value="many">Many files of one size</option><option value="mixed">Mixed sizes</option><option value="edge">Difficult names and sizes</option></select></div>
+        <div data-s="single many"><label for="s-size">Size of each file in MiB (up to {{ largest }})</label><input id="s-size" type="number" min="0.001" step="any" max="{{ largest }}" value="100"></div>
+        <div data-s="many mixed"><label for="s-count">Number of files (up to {{ max_files }})</label><input id="s-count" type="number" min="1" max="{{ max_files }}" value="100"></div>
+        <div data-s="single many mixed edge"><label for="s-seed">Random seed</label><input id="s-seed" type="number" min="0" value="{{ seed }}"></div>
+        <div data-s="single many mixed edge"><label for="s-name">Name (optional)</label><input id="s-name" type="text" maxlength="80"></div>
+      </div>
+      <div class="row field"><button class="btn primary">Generate</button><span class="note">Synthetic random data, made on this computer.</span></div>
+    </form>
+    <div class="body" id="job" hidden>
+      <div class="row"><span id="job-title"></span><button class="btn sm danger push" id="job-cancel" type="button">Cancel</button></div>
+      <div class="meter field"><i id="job-bar"></i></div>
+      <dl class="facts flow field" id="job-facts"></dl>
+    </div>
+    <div class="scroll" id="list"></div>
+  </section>
+
+  <section class="panel" id="explorer" hidden>
+    <header><h2 id="explorer-name"></h2>
+      <input class="auto sm-input" id="search" type="search" placeholder="Search names" aria-label="Search names">
+      <select class="auto sm-input" id="type" aria-label="File type"></select>
+      <select class="auto sm-input" id="status" aria-label="Integrity"><option value="">Any integrity</option></select>
+      <span class="muted small" id="shown" role="status"></span>
+      <button class="btn sm" id="preview-selected" type="button" disabled>Inspect</button>
+    </header>
+    <div class="files-layout"><div class="tree" id="tree" aria-label="Folders"></div><div class="vlist" id="files-list" tabindex="0" role="grid" aria-label="Files"></div></div>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js" defer></script>
+<script src="/static/content_view.js" defer></script>
+<script src="/static/flow.js" defer></script>
+<script src="/static/library_job.js" defer></script>
+<script src="/static/uploads.js" defer></script>
+<script src="/static/datasets.js" defer></script>
+{% endblock %}

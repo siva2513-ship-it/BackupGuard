@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from .. import picker
 from ..cloud import MIB, Cloud
@@ -232,7 +233,10 @@ def add_workspace_api(
     async def write_piece(
         upload_id: str, number: int, offset: int, request: Request, _visitor: Editor
     ) -> dict[str, int]:
-        return {"received": await uploads.write(upload_id, number, offset, request.stream())}
+        try:
+            return {"received": await uploads.write(upload_id, number, offset, request.stream())}
+        except ClientDisconnect:  # paused or closed; what arrived is kept
+            raise HTTPException(400, "the upload was interrupted") from None
 
     @app.post("/api/uploads/{upload_id}/finish")
     async def finish(upload_id: str, _visitor: Editor) -> dict[str, str]:

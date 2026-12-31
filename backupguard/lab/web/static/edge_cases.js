@@ -37,23 +37,23 @@
     for (const c of cases) {
       if (!groups.has(c.group)) {
         const list = make("div", undefined, "cases");
-        $("groups").append(make("h2", c.group), list);
+        $("groups").append(make("h2", c.group, "group"), list);
         groups.set(c.group, list);
       }
-      const card = make("article"), top = make("div", undefined, "d-flex align-items-center gap-2");
-      const badge = make("span"), list = make("dl", undefined, "lab-facts"), buttons = make("div", undefined, "buttons");
-      top.append(make("span", c.id, "mono lab-muted me-auto"));
-      if (c.simulated) top.append(make("span", "simulated", "lab-note my-0"));
+      const card = make("article"), top = make("div", undefined, "row");
+      const badge = make("span"), list = make("dl", undefined, "facts"), buttons = make("div", undefined, "row");
+      top.append(make("span", c.id, "mono muted grow"));
+      if (c.simulated) top.append(make("span", "simulated", "muted small"));
       top.append(badge);
-      const run = make("button", "Run test", "btn btn-sm btn-outline-light");
-      const see = make("button", "View evidence", "btn btn-sm btn-outline-secondary");
+      const run = make("button", "Run test", "btn sm");
+      const see = make("button", "View evidence", "btn sm");
       run.type = see.type = "button";
       run.setAttribute("aria-label", `Run test ${c.id}`);
       see.setAttribute("aria-label", `View evidence of ${c.id}`);
       run.addEventListener("click", () => send("/api/edge-cases/run", { number: c.number }));
       see.addEventListener("click", () => evidence(c));
       buttons.append(run, see);
-      card.append(top, make("h3", c.title), make("p", c.description, "lab-note mt-0"), list, buttons);
+      card.append(top, make("h3", c.title), make("p", c.description, "note"), list, buttons);
       groups.get(c.group).append(card);
       cards.set(c.number, { card, badge, list, run, see });
     }
@@ -67,7 +67,7 @@
       const { card, badge, list, run, see } = cards.get(c.number);
       const exists = c.state !== "NOT IMPLEMENTED";
       card.className = `case ${c.state.replace(" ", "-")}`;
-      badge.className = `lab-badge ${STYLE[c.state] || ""}`;
+      badge.className = `badge ${STYLE[c.state] || ""}`;
       badge.textContent = c.state;
       facts(list, exists ? [
         ["Expected", c.expected],

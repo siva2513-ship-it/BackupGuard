@@ -1,2 +1,23 @@
 {% extends "base.html" %}
-{% block main %}<h1>{{ title }}</h1>{% endblock %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <section class="panel"><header><h2>Step that is running</h2><span class="mono" id="share"></span></header><div class="body" id="step"></div></section>
+  <h2 class="group">BackupGuard: the server and the commands it runs</h2>
+  <dl class="stats" id="app"></dl>
+  <div class="grid"><section class="panel c4"><header><h2>Processor</h2></header><div class="body"><div id="a-cpu"></div></div></section>
+    <section class="panel c4"><header><h2>Memory</h2></header><div class="body"><div id="a-memory"></div></div></section>
+    <section class="panel c4"><header><h2>Speed of the running step</h2></header><div class="body"><div id="a-speed"></div></div></section></div>
+  <h2 class="group">The whole computer, with every other program</h2>
+  <div class="grid"><section class="panel c6"><header><h2>Processor</h2></header><div class="body"><div id="s-cpu"></div></div></section>
+    <section class="panel c6"><header><h2>Memory</h2></header><div class="body"><div id="s-memory"></div></div></section>
+    <section class="panel c6"><header><h2>Disk</h2></header><div class="body"><div id="s-disk"></div></div></section>
+    <section class="panel c6"><header><h2>Network</h2></header><div class="body"><div id="s-net"></div></div></section></div>
+  <p class="note">Measured once a second by the operating system. Processor shares are of the whole computer. File contents that are still in memory are read without using the disk.</p>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js" defer></script>
+<script src="/static/flow.js" defer></script>
+<script src="/static/monitor.js" defer></script>
+{% endblock %}
