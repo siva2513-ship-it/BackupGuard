@@ -20,7 +20,7 @@ Everything works offline with local storage. To use the cloud as well, connect y
 You need [Git](https://git-scm.com) and [Python 3.11 or newer](https://www.python.org/downloads/).
 
 ```
-git clone -b feature/backupguard-lab https://github.com/siva2513-ship-it/BackupGuard.git
+git clone https://github.com/siva2513-ship-it/BackupGuard.git
 cd BackupGuard
 ```
 
