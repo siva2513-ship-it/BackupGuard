@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if token %}<meta name="lab-token" content="{{ token }}">{% endif %}
+  <title>{% block title %}{{ title }}{% endblock %} · BackupGuard</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+{% macro icon(name) %}<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#{{ name }}"></use></svg>{% endmacro %}
+{% if navigation %}
+<div class="app">
+  <div class="side">
+    <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="20" height="20"><span class="name">BackupGuard</span></a>
+    <nav aria-label="Pages">
+      {% for group, pages in navigation.items() %}
+      <h2>{{ group }}</h2>
+      {% for link, name, _, image in pages %}<a href="{{ link }}" title="{{ name }}" {% if link == path %}aria-current="page"{% endif %}>{{ icon(image) }}<span class="name">{{ name }}</span></a>
+      {% endfor %}{% endfor %}
+    </nav>
+    <div class="side-foot"><button class="btn quiet sm" id="narrow" type="button" aria-label="Narrow navigation" title="Narrow navigation">{{ icon("side") }}<span class="name">Narrow</span></button></div>
+  </div>
+  <div>
+    <header class="top">
+      <h1>{{ title }}</h1>
+      <div class="facts-line">
+        <span class="fact optional" id="top-dataset">Dataset <b>none</b></span>
+        <span class="fact optional" id="top-store">Storage <b>not chosen</b></span>
+        {% if workspace %}<a class="fact" id="top-cloud" href="/storage"><i class="dot"></i>AWS <b>not tested</b></a>{% endif %}
+        <span class="fact" id="top-jobs"><i class="dot"></i>Running <b>none</b></span>
+        <span class="fact optional" id="top-health"><i class="dot"></i>System <b>good</b></span>
+        <button class="btn quiet sm" id="bell" type="button" aria-expanded="false" aria-controls="notices" aria-label="Notifications" title="Notifications">{{ icon("bell") }}<span id="bell-count"></span></button>
+        <a class="btn sm" id="present" href="/lab#present" title="Presentation mode">{{ icon("screen") }}Present</a>
+        {% if login %}<button class="btn sm" id="logout" type="button">Log out</button>{% endif %}
+      </div>
+    </header>
+    <section class="drawer" id="notices" aria-label="Notifications" hidden><header><h2>Notifications</h2></header><div class="body"><div class="log" id="notice-list"></div></div></section>
+    <main>{% block main %}{% endblock %}</main>
+  </div>
+</div>
+<div class="toasts" id="toasts"></div>
+<script src="/static/core.js" defer></script>
+<script src="/static/shell.js" defer></script>
+{% else %}
+<main>{% block plain %}{% endblock %}</main>
+{% endif %}
+{% block scripts %}{% endblock %}
+</body>
+</html>

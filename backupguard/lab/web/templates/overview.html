@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <dl class="stats" id="cards"></dl>
+  <div class="grid">
+    <section class="panel c5"><header><h2>Health of stored copies</h2></header><div class="body" id="health"></div></section>
+    <section class="panel c7"><header><h2>Verification history</h2><span class="muted small">Each check of the last 30 days with one</span></header><div class="body" id="history"></div></section>
+    <section class="panel c7"><header><h2>Local and AWS replicas</h2></header><div class="scroll" id="replicas"></div></section>
+    <section class="panel c5"><header><h2>Storage used by backups</h2></header><div class="body" id="storage"></div></section>
+    <section class="panel c7"><header><h2>Recent checks that did not pass</h2><a class="btn sm" href="/audits">All checks</a></header><div class="scroll" id="failed"></div></section>
+    <section class="panel c5"><header><h2>Running now</h2></header><div class="body" id="running"></div></section>
+    <section class="panel c4"><header><h2>Processor</h2><span class="mono small" id="now-cpu"></span></header><div class="body"><div id="chart-cpu"></div></div></section>
+    <section class="panel c4"><header><h2>Memory</h2><span class="mono small" id="now-memory"></span></header><div class="body"><div id="chart-memory"></div></div></section>
+    <section class="panel c4"><header><h2>Network of this computer</h2><span class="mono small" id="now-net"></span></header><div class="body"><div id="chart-net"></div></div></section>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js" defer></script>
+<script src="/static/flow.js" defer></script>
+<script src="/static/overview.js" defer></script>
+{% endblock %}

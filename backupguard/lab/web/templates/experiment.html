@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+{% block main %}
+<section class="steps panel" id="steps" aria-label="Presentation steps">
+  <ol id="step-list"></ol>
+  <button class="btn sm" id="fullscreen" type="button">Full screen</button>
+  <button class="btn sm" id="leave" type="button">Leave</button>
+</section>
+
+<div class="stack simple" id="experiment">
+  <section class="row" aria-label="Experiment state">
+    <span class="badge" id="state" role="status">CONNECTING</span>
+    <span class="muted mono" id="experiment-id"></span>
+    <span class="problem" id="problem" role="alert" hidden></span>
+    <span class="row push">
+      <button class="btn sm danger" id="cancel" type="button" disabled>Cancel</button>
+      <a class="btn sm" id="export" href="/api/export" download>Export results</a>
+      <button class="btn sm" id="reset" type="button" disabled>Reset experiment</button>
+      <button class="btn sm only-work" id="toggle-side" type="button" aria-expanded="false" aria-controls="live-side">Show details</button>
+    </span>
+  </section>
+
+  <dl class="stats headline" id="headline"></dl>
+
+  <section class="panel controls" aria-label="Experiment steps">
+    <form id="dataset-form" data-step="1">
+      <h3><span>1</span>Files</h3>
+      <label for="kind">Dataset</label>
+      <select id="kind">
+        {% if workspace %}<option value="library">One of my datasets</option>{% endif %}
+        <option value="single" {% if workspace %}selected{% endif %}>Generate one file</option>
+        <option value="many">Generate many files</option>
+        <option value="mixed">Generate mixed sizes</option>
+        <option value="edge">Generate difficult names and sizes</option>
+        {% if not workspace %}<option value="upload">A copy of my own file</option>{% endif %}
+      </select>
+      {% if workspace %}
+      <div class="field" data-for="library">
+        <label for="library">My dataset</label>
+        <select id="library"></select>
+        <p class="note" id="library-note"></p>
+      </div>
+      {% else %}
+      <div class="field" data-for="upload">
+        <label for="upload">File (up to {{ max_upload }} MiB)</label>
+        <input id="upload" type="file">
+      </div>
+      {% endif %}
+      <div class="fields field">
+        <div data-for="single many">
+          <label for="size">Size of each file</label>
+          <select id="size">
+            {% for size in sizes %}<option value="{{ size }}" {% if size == 10 %}selected{% endif %}>{% if size >= 1024 %}{{ size // 1024 }} GiB{% else %}{{ size }} MiB{% endif %}</option>
+            {% endfor %}<option value="custom">Custom</option>
+          </select>
+        </div>
+        <div data-for="custom">
+          <label for="custom-size">Size in KiB</label>
+          <input id="custom-size" type="number" min="0" max="{{ largest * 1024 }}" value="64">
+        </div>
+        <div data-for="many mixed">
+          <label for="count">Files</label>
+          <input id="count" type="number" min="1" max="{{ max_files }}" value="20" title="Up to {{ max_files }}">
+        </div>
+        <div data-for="single many mixed edge">
+          <label for="seed">Random seed</label>
+          <input id="seed" type="number" min="0" value="{{ seed }}" title="The same seed gives the same files">
+        </div>
+      </div>
+      <button class="btn primary wide field" id="generate" disabled>Generate files</button>
+    </form>
+
+    <form id="backup-form" data-step="2">
+      <h3><span>2</span>Backup</h3>
+      <fieldset>
+        <legend class="label">Storage</legend>
+        <div class="stack" id="modes">
+          <label class="inline"><input type="radio" name="mode" value="local" checked> Local storage</label>
+          {% if workspace %}
+          <label class="inline"><input type="radio" name="mode" value="s3"> AWS S3</label>
+          <label class="inline"><input type="radio" name="mode" value="both"> Local storage and AWS S3</label>
+          {% endif %}
+        </div>
+      </fieldset>
+      <p class="note field" id="mode-note"></p>
+      <button class="btn primary wide field" id="backup" disabled>Create backup</button>
+    </form>
+
+    <form id="fault-form" data-step="3">
+      <h3><span>3</span>Damage</h3>
+      <div class="field" id="replica-box" hidden>
+        <label for="replica">Damage which backup</label>
+        <select id="replica"></select>
+      </div>
+      <div class="field">
+        <label for="fault">Type</label>
+        <select id="fault">
+          {% for title, faults in faults %}<optgroup label="{{ title }}">
+            {% for id, name in faults.items() %}<option value="{{ id }}">{{ name }}</option>
+            {% endfor %}</optgroup>
+          {% endfor %}
+        </select>
+        <p class="note" id="fault-note" hidden></p>
+      </div>
+      <div class="field">
+        <label for="file">File</label>
+        <select id="file"><option value="">Chosen by the seed</option></select>
+      </div>
+      <div class="field" data-fault="bit_flip whole_chunk chunk_boundary zero_fill truncate source_modified">
+        <label for="position">Position in the file: <output id="position-value" for="position">50%</output></label>
+        <input id="position" type="range" min="0" max="100" step="0.1" value="50">
+      </div>
+      <div class="fields field">
+        <div data-fault="random_bits append">
+          <label for="quantity">Bits or bytes</label>
+          <input id="quantity" type="number" min="1" max="{{ max_quantity }}" value="5">
+        </div>
+        <div>
+          <label for="fault-seed">Random seed</label>
+          <input id="fault-seed" type="number" min="0" value="{{ seed }}">
+        </div>
+      </div>
+      <button class="btn danger wide field" id="inject" disabled>Inject damage</button>
+    </form>
+
+    <div data-step="4">
+      <h3><span>4</span>Check</h3>
+      <button class="btn wide" id="timestamps" type="button" disabled>Run timestamp check</button>
+      <button class="btn primary wide field" id="verify" type="button" disabled>Run L3 verification</button>
+      <p class="note field" id="verify-note"></p>
+      <button class="btn wide field" id="inspect" type="button" disabled>Inspect damage</button>
+    </div>
+  </section>
+
+  <div class="lab-layout wide" id="layout">
+    <div class="stack">
+      <section class="panel" id="compare-panel">
+        <header><h2>Original, signed manifest and backup</h2><span class="muted mono wrap-any" id="compare-file"></span></header>
+        <div class="body">
+          <p class="muted" id="compare-empty">Create a backup to compare its files.</p>
+          <div id="compare" hidden>
+            <div class="sides only-work">
+              <div><h3 class="small muted">Original now</h3><dl class="facts" id="compare-source"></dl></div>
+              <div><h3 class="small muted">Signed manifest</h3><dl class="facts" id="compare-manifest"></dl></div>
+              <div><h3 class="small muted">Stored backup</h3><dl class="facts" id="compare-stored"></dl></div>
+            </div>
+            <div class="content-box" id="content"></div>
+          </div>
+        </div>
+      </section>
+
+      <div class="center">
+        <section class="panel">
+          <header><h2>Chunk map</h2><div class="segment" id="map-replicas" role="group" aria-label="Which backup" hidden></div></header>
+          <div class="body">
+            <p class="muted" id="map-empty">Create a backup to see its chunks.</p>
+            <div id="map-box" hidden></div>
+          </div>
+        </section>
+        <section class="panel only-work">
+          <header><h2>Data flow</h2><span class="muted small">Choose a node for its details</span></header>
+          <div class="body"><div id="flow"></div><div class="field" id="flow-details" aria-live="polite" hidden></div></div>
+        </section>
+      </div>
+
+      <section class="panel" aria-label="Verdicts">
+        <header><h2>Traditional check or BackupGuard</h2><div class="segment" id="verdict-replicas" role="group" aria-label="Which backup" hidden></div></header>
+        <div class="verdicts" id="verdicts">
+          <div id="verdict-timestamp"><h3 class="small muted">Timestamp only</h3><p class="verdict-text">Not run yet</p><dl class="facts"></dl></div>
+          <div id="verdict-timestamp_and_size"><h3 class="small muted">Timestamp and size</h3><p class="verdict-text">Not run yet</p><dl class="facts"></dl></div>
+          <div id="verdict-l3"><h3 class="small muted">BackupGuard L3</h3><p class="verdict-text">Not run yet</p><dl class="facts"></dl></div>
+        </div>
+      </section>
+
+      <div class="grid">
+        <section class="panel c6"><header><h2>What was really damaged</h2><span class="muted small">L3 is never told this</span></header>
+          <div class="body"><dl class="facts" id="truth"></dl></div></section>
+        <section class="panel c6"><header><h2>What L3 found</h2></header><div class="body" id="found"></div></section>
+      </div>
+
+      <section class="panel only-work" id="usage-box" hidden>
+        <header><h2>Measured cost of each step</h2></header>
+        <div class="scroll" tabindex="0" role="group" aria-label="Cost of each step"><table>
+          <thead><tr><th scope="col">Step</th><th scope="col" class="num">Time</th><th scope="col" class="num">Data</th><th scope="col" class="num">Average speed</th><th scope="col" class="num">Average processor</th><th scope="col" class="num">Highest memory</th><th scope="col" class="num">S3 up</th><th scope="col" class="num">S3 down</th></tr></thead>
+          <tbody id="usage"></tbody></table></div>
+      </section>
+    </div>
+
+    <aside class="stack" id="live-side" aria-label="Live panel">
+      <section class="panel"><header><h2 id="progress-step">No step has run yet</h2><span class="mono" id="progress-share"></span></header>
+        <div class="body">
+          <div class="meter" role="progressbar" aria-labelledby="progress-step" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="progress-bar"></i></div>
+          <dl class="facts flow field" id="progress-facts"></dl>
+        </div></section>
+      <section class="panel"><header><h2>Processor</h2><span class="mono small" id="now-cpu"></span></header><div class="body"><div id="chart-cpu"></div></div></section>
+      <section class="panel"><header><h2>Memory of BackupGuard</h2><span class="mono small" id="now-memory"></span></header><div class="body"><div id="chart-memory"></div></div></section>
+      <section class="panel"><header><h2>Log</h2>
+          <select class="auto sm-input" id="level" aria-label="Show"><option value="">All</option><option>INFO</option><option>SUCCESS</option><option>WARNING</option><option>ERROR</option></select>
+          <a class="btn sm" href="/api/log" download>Download</a></header>
+        <div class="log" id="log" tabindex="0" aria-label="Log messages"></div></section>
+    </aside>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js" defer></script>
+<script src="/static/content_view.js" defer></script>
+<script src="/static/chunk_explorer.js" defer></script>
+<script src="/static/flow.js" defer></script>
+<script src="/static/lab.js" defer></script>
+{% endblock %}

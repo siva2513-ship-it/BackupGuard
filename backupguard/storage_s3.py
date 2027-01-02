@@ -15,9 +15,11 @@ import contextlib
 import hashlib
 import os
 import re
+import threading
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Optional
 
 import boto3
 from botocore.config import Config
@@ -48,7 +50,11 @@ from .storage import (
 )
 
 MAX_KEY_BYTES = 1024  # S3 limit
-MAX_UPLOAD_BYTES = 5 * 1024**3  # S3 limit for one request
+MAX_PARTS = 10_000  # S3 limit for one object
+MAX_UPLOAD_BYTES = MAX_PARTS * 5 * 1024**3  # S3 allows parts of up to 5 GiB
+MULTIPART_BYTES = 64 * 1024**2  # larger files are uploaded in parts
+PART_BYTES = 8 * 1024**2  # small, so an upload stops soon when asked to
+UPLOAD_THREADS = 4  # so at most 4 parts are in memory
 
 _BAD_CREDENTIALS = {"AccessDenied", "ExpiredToken", "InvalidToken", "InvalidAccessKeyId"}
 _UNAVAILABLE = {"NoSuchBucket", "RequestTimeout", "SlowDown", "Throttling"}
@@ -70,13 +76,21 @@ class S3Store(Store):
     kind = "s3"
     keeps_versions = True
 
-    def __init__(self, bucket: str, prefix: str = "") -> None:
+    # Called with the number of bytes S3 has confirmed, from any thread. If it
+    # raises, the upload stops and nothing is stored.
+    on_upload: Optional[Callable[[int], None]] = None
+    upload_threads = UPLOAD_THREADS
+
+    def __init__(
+        self, bucket: str, prefix: str = "", session: Optional[boto3.Session] = None
+    ) -> None:
         self.bucket = bucket
         self.prefix = prefix.strip("/")
         with self._translate_errors(bucket):
             # The SDK would stop at the first bad checksum. BackupGuard compares
             # its own hashes instead, so it can name the damaged part.
-            self._s3 = boto3.client("s3", config=Config(response_checksum_validation="when_required"))
+            config = Config(response_checksum_validation="when_required")
+            self._s3 = (session or boto3).client("s3", config=config)
         self._versioning_checked = False
         self._store_id: Optional[str] = None
 
@@ -118,8 +132,9 @@ class S3Store(Store):
         """Upload ``local_file`` to ``relative_path`` in the S3 store.
 
         Never overwrites an existing object: if the target already exists,
-        raise StoreError. The caller must choose a new versioned path. One
-        request can upload at most 5 GiB.
+        raise StoreError. The caller must choose a new versioned path. Large
+        files are sent in parts, and the object appears only when all of them
+        have arrived.
         """
         key = self._object_key(relative_path)
         self._require_versioning()
@@ -131,15 +146,19 @@ class S3Store(Store):
             with open(long_path(Path(local_file)), "rb") as fh:
                 size = os.fstat(fh.fileno()).st_size
                 if size > MAX_UPLOAD_BYTES:
-                    raise ObjectTooLarge(f"larger than 5 GiB, the limit for S3: {relative_path}")
+                    raise ObjectTooLarge(f"too large for S3: {relative_path}")
                 with self._translate_errors(relative_path):
-                    response = self._s3.put_object(
-                        Bucket=self.bucket,
-                        Key=key,
-                        Body=fh,
-                        ChecksumAlgorithm="SHA256",
-                        IfNoneMatch="*",
-                    )
+                    if size > MULTIPART_BYTES:
+                        response = self._put_in_parts(key, fh, size)
+                    else:
+                        response = self._s3.put_object(
+                            Bucket=self.bucket,
+                            Key=key,
+                            Body=fh,
+                            ChecksumAlgorithm="SHA256",
+                            IfNoneMatch="*",
+                        )
+                        self._report(size)
         except OSError as exc:
             raise SourceReadError(f"cannot read source {local_file}: {exc}") from exc
 
@@ -222,6 +241,56 @@ class S3Store(Store):
         return self._read(relative_path, version_id)
 
     # ------------------------------------------------------------------ Helpers
+
+    def _report(self, sent: int) -> None:
+        if self.on_upload:
+            self.on_upload(sent)
+
+    def _put_in_parts(self, key: str, fh: BinaryIO, size: int) -> dict[str, Any]:
+        """Upload an open file in parallel parts, without replacing an object."""
+        target = {"Bucket": self.bucket, "Key": key}
+        part_bytes = max(PART_BYTES, -(-size // MAX_PARTS))
+        upload = self._s3.create_multipart_upload(**target, ChecksumAlgorithm="SHA256")
+        target["UploadId"] = upload["UploadId"]
+        stopped = threading.Event()
+
+        def send(number: int, body: bytes) -> dict[str, Any]:
+            if stopped.is_set():
+                return {}
+            part = self._s3.upload_part(
+                **target, PartNumber=number, Body=body, ChecksumAlgorithm="SHA256"
+            )
+            self._report(len(body))
+            return {
+                "PartNumber": number, "ETag": part["ETag"], "ChecksumSHA256": part["ChecksumSHA256"]
+            }
+
+        parts: list[dict[str, Any]] = []
+        try:
+            with ThreadPoolExecutor(self.upload_threads) as pool:
+                running: set[Future] = set()
+                try:
+                    number = 0
+                    while body := fh.read(part_bytes):
+                        number += 1
+                        running.add(pool.submit(send, number, body))
+                        if len(running) >= self.upload_threads:  # bounds the memory used
+                            done, running = wait(running, return_when=FIRST_COMPLETED)
+                            parts += [future.result() for future in done]
+                    parts += [future.result() for future in running]
+                except BaseException:
+                    stopped.set()
+                    raise
+            parts.sort(key=lambda part: part["PartNumber"])
+            return self._s3.complete_multipart_upload(
+                **target, MultipartUpload={"Parts": parts}, IfNoneMatch="*"
+            )
+        except BaseException:
+            # Not visible as an object, but S3 charges for the parts until they
+            # are removed. This needs s3:AbortMultipartUpload.
+            with contextlib.suppress(ClientError, BotoCoreError):
+                self._s3.abort_multipart_upload(**target)
+            raise
 
     def _read(self, relative_path: str, version_id: Optional[str], **options: Any) -> bytes:
         if version_id is not None:

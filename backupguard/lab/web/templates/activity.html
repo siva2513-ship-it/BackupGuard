@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <section class="panel"><header><h2>What was done</h2>
+    <input class="auto sm-input" id="search" type="search" placeholder="Search" aria-label="Search">
+    <select class="auto sm-input" id="area" aria-label="Area"><option value="">Every area</option></select>
+    <select class="auto sm-input" id="level" aria-label="Level"><option value="">Every level</option><option>INFO</option><option>SUCCESS</option><option>WARNING</option><option>ERROR</option></select>
+    <span class="muted small" id="total" role="status"></span></header>
+    <div class="log tall" id="log" tabindex="0" aria-label="Activity"></div></section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/activity.js" defer></script>
+{% endblock %}

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <div class="grid">
+    <form class="panel c5" id="form"><header><h2>AWS S3 bucket</h2></header><div class="body">
+      <div class="fields"><div><label for="bucket">Bucket</label><input id="bucket" type="text" autocomplete="off" spellcheck="false"></div>
+        <div><label for="region">Region</label><input id="region" type="text" placeholder="ap-south-1" autocomplete="off" spellcheck="false"></div>
+        <div><label for="profile">AWS profile (empty: default)</label><input id="profile" type="text" autocomplete="off" spellcheck="false"></div>
+        <div><label for="max">Largest single upload in MiB</label><input id="max" type="number" min="1" max="1048576"></div>
+        <div><label for="threads">Parts uploaded at once</label><input id="threads" type="number" min="1" max="16"></div></div>
+      <div class="row field"><button class="btn primary">Save</button><button class="btn" id="test" type="button">Test connection</button></div>
+      <p class="note field">Credentials are found by the AWS SDK on this computer. BackupGuard does not read, show or keep them. It never creates a bucket or changes its settings.</p></div></form>
+    <section class="panel c7"><header><h2>Connection</h2><span id="status"></span></header><div class="body" id="report"></div></section>
+    <section class="panel c5"><header><h2>Safety</h2></header><div class="body stack">
+      <label class="inline"><input type="checkbox" id="enabled"> Allow this program to use S3</label>
+      <div class="row"><button class="btn danger" id="stop" type="button">Emergency stop</button><span class="note">Stops running S3 work and switches S3 off here.</span></div>
+      <p class="note">This only stops requests from this program. It changes nothing in AWS: the bucket stays open for others, and what is already stored is still billed.</p></div></section>
+    <section class="panel c7"><header><h2>Sent and received by this program</h2></header><div class="body"><dl class="facts" id="usage"></dl><p class="note field">Counted here, not by AWS. This is not a bill.</p></div></section>
+    <section class="panel"><header><h2>Objects left by Lab experiments</h2><button class="btn sm" id="list" type="button">List objects in S3</button></header><div class="scroll" id="inventory"><p class="empty">The list is only read from S3 when you ask for it.</p></div></section>
+    <section class="panel"><header><h2>Local storage</h2></header><div class="body"><dl class="facts" id="local"></dl></div></section>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/content_view.js" defer></script>
+<script src="/static/storage.js" defer></script>
+{% endblock %}

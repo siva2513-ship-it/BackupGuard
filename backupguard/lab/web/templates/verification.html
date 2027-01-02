@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <section class="panel" id="job" hidden><header><h2 id="job-title"></h2><button class="btn sm danger" id="job-cancel" type="button">Cancel</button></header>
+  <div class="body"><div class="meter"><i id="job-bar"></i></div><dl class="facts flow field" id="job-facts"></dl><details class="field"><summary class="muted small">Output of the command</summary><div class="log" id="job-log" tabindex="0"></div></details></div></section>
+  <section class="panel"><header><h2>Check backups with L3</h2><span class="muted small">L3 reads every stored byte and every original, and compares each chunk with the signed manifest</span></header><div class="scroll" id="list"></div></section>
+  <section class="panel" id="result" hidden><header><h2 id="result-title"></h2><a class="btn sm" id="result-link">Full record</a></header><div class="body" id="result-body"></div></section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/flow.js" defer></script>
+<script src="/static/library_job.js" defer></script>
+<script src="/static/charts.js" defer></script>
+<script src="/static/content_view.js" defer></script>
+<script src="/static/audit_view.js" defer></script>
+<script src="/static/verification.js" defer></script>
+{% endblock %}

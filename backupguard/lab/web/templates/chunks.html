@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <section class="panel"><header><h2>Chunks</h2><select class="auto sm-input" id="source" aria-label="Backup"></select><span class="muted small" id="about"></span></header>
+    <div class="body"><div id="explorer" hidden></div><div id="nothing" hidden></div>
+      <p class="note field">FastCDC cuts each file where its content says so, so chunks have different lengths. Drag to move, hold Ctrl and scroll to zoom, click a chunk for its hashes.</p></div></section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js" defer></script>
+<script src="/static/content_view.js" defer></script>
+<script src="/static/chunk_explorer.js" defer></script>
+<script src="/static/chunks.js" defer></script>
+{% endblock %}

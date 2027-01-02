@@ -268,7 +268,7 @@ def test_file_too_large_for_s3_does_not_stop_the_backup(env, monkeypatch):
     (env.source / "huge.bin").write_bytes(b"1" * 50_001)
     (env.source / "small").write_bytes(b"1")
     code, out = env.backup()
-    assert code == 1 and "huge.bin: larger than 5 GiB" in out and "1 copied" in out
+    assert code == 1 and "huge.bin: too large for S3" in out and "1 copied" in out
 
 
 def test_dataset_cannot_silently_move_to_another_store(env, tmp_path):

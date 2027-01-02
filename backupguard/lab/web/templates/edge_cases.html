@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <section class="panel"><header><h2>30 edge cases</h2>
+    <button class="btn sm danger" id="cancel" type="button" disabled>Cancel</button>
+    <button class="btn sm primary" id="run-all" type="button" disabled>Run all tests</button></header>
+    <div class="body">
+      <p class="note">Each test makes its own files and backup, damages them, and runs the real L3 check. It passes only if L3 reports exactly the expected status and no false alarm. Everything is deleted afterwards. They use local storage.</p>
+      <div class="meter field" role="progressbar" aria-label="Tests finished" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="cases-bar"></i></div>
+      <p class="mono field" id="summary" role="status">Loading</p>
+      <p class="problem field" id="problem" role="alert" hidden></p>
+    </div></section>
+  <div class="stack" id="groups"></div>
+</div>
+<dialog class="large" id="evidence" aria-labelledby="evidence-title">
+  <header><h2 id="evidence-title"></h2><a class="btn sm" id="evidence-file" download>Download</a><button class="btn sm" id="evidence-close" type="button">Close</button></header>
+  <div class="body stack">
+    <div class="sides"><div><h3>What was really done</h3><dl class="facts field" id="evidence-truth"></dl></div><div><h3>What L3 reported</h3><dl class="facts field" id="evidence-l3"></dl></div></div>
+    <h3>Log of this test</h3><div class="log pane" id="evidence-log" tabindex="0"></div>
+  </div>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script src="/static/edge_cases.js" defer></script>
+{% endblock %}

@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <section class="panel"><header><h2>Signed versions</h2><select class="auto sm-input" id="dataset" aria-label="Backup"></select></header>
+    <div class="scroll" id="versions"></div></section>
+  <section class="panel" id="manifest" hidden><header><h2 id="title"></h2><input class="auto sm-input" id="search" type="search" placeholder="Search files" aria-label="Search files"><a class="btn sm" id="download" download>Download JSON</a></header>
+    <div class="body"><dl class="facts" id="about"></dl></div><div class="scroll" id="files"></div></section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/manifests.js" defer></script>
+{% endblock %}

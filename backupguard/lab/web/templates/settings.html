@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="stack">
+  <p class="problem" id="problem" role="alert" hidden></p>
+  <div class="grid">
+    <form class="panel c6" id="form"><header><h2>This browser</h2></header><div class="body">
+      <label for="piece">Size of an upload piece in MiB (1 to {{ max_piece }})</label><input id="piece" type="number" min="1" max="{{ max_piece }}" required>
+      <p class="note field">Larger pieces are a little faster. Smaller ones lose less when the connection breaks.</p>
+      <button class="btn primary field">Save</button></div></form>
+    <section class="panel c6"><header><h2>S3</h2></header><div class="body"><p>Bucket, upload limits and the off switch are under <a href="/storage">Storage Connections</a>.</p></div></section>
+    <section class="panel"><header><h2>This program</h2><span class="muted small">Set before the start, with environment variables</span></header><div class="scroll"><table>
+      <thead><tr><th scope="col">Setting</th><th scope="col">Value</th><th scope="col">Variable</th></tr></thead><tbody>
+      <tr><th scope="row">Address</th><td class="mono">{{ settings.host }}:{{ settings.port }}, this computer only</td><td class="mono">LAB_PORT</td></tr>
+      <tr><th scope="row">Datasets, backups and signing key</th><td class="mono wrap-any">{{ settings.workspace }}</td><td class="mono">LAB_WORKSPACE</td></tr>
+      <tr><th scope="row">Largest generated file</th><td class="mono">{{ "{:,}".format(settings.max_file_mib) }} MiB</td><td class="mono">LAB_MAX_FILE_MIB</td></tr>
+      <tr><th scope="row">Largest generated dataset</th><td class="mono">{{ "{:,}".format(settings.max_total_mib) }} MiB</td><td class="mono">LAB_MAX_TOTAL_MIB</td></tr>
+      <tr><th scope="row">Generated files</th><td class="mono">{{ "{:,}".format(settings.max_files) }}</td><td class="mono">LAB_MAX_FILES</td></tr>
+      <tr><th scope="row">Operations at the same time</th><td class="mono">{{ settings.max_running }}</td><td class="mono">LAB_MAX_RUNNING</td></tr>
+      <tr><th scope="row">Longest operation</th><td class="mono">{{ settings.max_run_minutes }} minutes</td><td class="mono">LAB_MAX_RUN_MINUTES</td></tr>
+      </tbody></table></div>
+      <div class="body"><p class="note">Keep a copy of the .env file in that folder. It holds the key that signs your backups: without it they cannot be checked.</p></div></section>
+    <section class="panel"><header><h2>Levels of verification</h2></header><div class="body"><dl class="facts"><dt>L3, every byte</dt><dd class="healthy">available</dd><dt>L2, sampled chunks</dt><dd>NOT IMPLEMENTED</dd><dt>L1, sizes and versions</dt><dd>NOT IMPLEMENTED</dd><dt>Restore</dt><dd>NOT IMPLEMENTED</dd></dl></div></section>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/settings.js" defer></script>
+{% endblock %}
